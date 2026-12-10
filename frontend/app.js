@@ -1,7 +1,7 @@
 /**
- * Saarthi - 100% Exact Replica Voice AI Client
- * Instant Textbox Typing, Sub-1.5s Turnaround Response,
- * Fast 240ms Silence Sensing, Continuous Mic Interruption, and Zero Emojis
+ * Saarthi - Full-Duplex Bidirectional WebSocket Voice AI Client
+ * Deepgram Nova-3 Live Streaming STT, Groq Streaming LLM,
+ * Rime Coda Sub-Clause TTS, Gapless WAV Playback & Instant Barge-In
  */
 
 // Global Application State
@@ -11,22 +11,30 @@ const state = {
   selectedLanguage: "en",
   micActive: false,
   agentAudioPlaying: false,
-  activeAudioElement: null,
-  recognition: null,
-  speechRecognitionActive: false,
-  isProcessingTurn: false,
-  currentLiveText: "",
-  userSpokenRecently: false,
-  lastSpeechTime: 0,
-  lastCommittedText: "",
-  lastCommittedTime: 0,
-  lastAgentAudioEndTime: 0,
+  ws: null,
+  wsConnecting: false,
   chatTurns: [],
+  activeAgentTurn: null,
+  activePlaybackTurnSeq: null,
+  minValidTurnSeq: 0,
   isDarkTheme: true,
+  // Microphone Capture & 60fps Analyser
   mediaStream: null,
   audioContext: null,
   analyser: null,
-  vadSilenceTimeout: null,
+  workletNode: null,
+  silentGainNode: null,
+  workletBlobUrl: null,
+  mediaRecorder: null,
+  // Gapless Sequential Web Audio Playback Queue
+  playbackAudioContext: null,
+  audioDecodeQueue: [],
+  isDecodingAudio: false,
+  activeAudioSources: [],
+  nextAudioStartTime: 0,
+  playbackGeneration: 0,
+  activeFallbackAudio: null,
+  // Tab 3: Live Audio Transcriber
   transcriberRecording: false,
   transcriberRecorder: null,
   transcriberChunks: [],
@@ -42,7 +50,6 @@ document.addEventListener("DOMContentLoaded", () => {
   loadSystemStatus();
   setupVoiceSelector();
   fetchServiceLogs();
-  initSpeechRecognition();
 });
 
 // ============================================================================
@@ -80,15 +87,15 @@ function setupVoiceSelector() {
 function onVoiceSelectionChanged(voiceId) {
   state.selectedVoice = voiceId;
   updateLanguagePill(voiceId);
-  if (state.recognition) {
-    updateRecognitionLanguage();
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify({ type: "config", voice: voiceId }));
   }
 }
 
 function updateLanguagePill(voiceId, languageKey = null) {
   const pillLabel = document.getElementById("active-language-label");
   if (!pillLabel) return;
-  
+
   if (languageKey === "hin" || voiceId === "nadi") {
     pillLabel.textContent = "Hindi (nadi)";
   } else if (languageKey === "spa" || voiceId === "luz") {
@@ -102,7 +109,7 @@ function updateLanguagePill(voiceId, languageKey = null) {
       nadi: "Hindi (nadi)",
       luz: "Spanish (luz)",
       aurelie: "French (aurelie)",
-      greta: "German (greta)"
+      greta: "German (greta)",
     };
     pillLabel.textContent = map[voiceId] || `${voiceId}`;
   }
@@ -113,17 +120,14 @@ function applyDetectedLanguage(detectedLang, speaker) {
     state.selectedVoice = "nadi";
     state.selectedLanguage = "hi";
     updateLanguagePill("nadi", "hin");
-    if (state.recognition) state.recognition.lang = "hi-IN";
   } else if (detectedLang === "spa" || speaker === "luz") {
     state.selectedVoice = "luz";
     state.selectedLanguage = "es";
     updateLanguagePill("luz", "spa");
-    if (state.recognition) state.recognition.lang = "es-ES";
-  } else if (detectedLang === "eng" || speaker === "astra") {
-    state.selectedVoice = "astra";
+  } else if (detectedLang === "eng" || speaker === "astra" || speaker === "marsh") {
+    state.selectedVoice = speaker === "marsh" ? "marsh" : "astra";
     state.selectedLanguage = "en";
-    updateLanguagePill("astra", "eng");
-    if (state.recognition) state.recognition.lang = "en-US";
+    updateLanguagePill(state.selectedVoice, "eng");
   }
   const sel = document.getElementById("header-voice-select");
   if (sel) {
@@ -185,11 +189,11 @@ function toggleTheme() {
 function switchTab(tabId) {
   state.activeTab = tabId;
 
-  document.querySelectorAll(".nav-item").forEach(btn => {
+  document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
   });
 
-  document.querySelectorAll(".tab-pane").forEach(pane => {
+  document.querySelectorAll(".tab-pane").forEach((pane) => {
     pane.classList.remove("active");
   });
   const target = document.getElementById(`tab-${tabId}`);
@@ -203,137 +207,61 @@ function switchTab(tabId) {
 }
 
 // ============================================================================
-// Real-time Speech Engine: Instant Textbox Typing & Fast 240ms Turn Sensing
+// Full-Duplex Bidirectional WebSocket Voice Pipeline (/ws/voice)
 // ============================================================================
 
-function initSpeechRecognition() {
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRecognition) {
-    console.warn("SpeechRecognition API not available in this browser.");
-    return;
+const PCM16_WORKLET_CODE = `
+class Pcm16CaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._targetRate = 16000;
+    this._chunkSize = 1600; // 100ms at 16kHz
+    this._buffer = new Int16Array(this._chunkSize);
+    this._offset = 0;
+    this._resamplePos = 0;
   }
 
-  const recognition = new SpeechRecognition();
-  recognition.continuous = true;
-  recognition.interimResults = true;
-  recognition.maxAlternatives = 1;
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || !input[0] || input[0].length === 0) return true;
+    const channel = input[0];
+    const ratio = sampleRate / this._targetRate;
 
-  recognition.onstart = () => {
-    state.speechRecognitionActive = true;
-  };
-
-  recognition.onresult = (event) => {
-    // ------------------------------------------------------------------------
-    // BARGE-IN: If user speaks while agent audio is playing, interrupt instantly!
-    // ------------------------------------------------------------------------
-    if (state.agentAudioPlaying) {
-      interruptAgentSpeech();
-    }
-
-    // Acoustic echo filter: ignore mic feedback immediately after agent audio ended
-    if (Date.now() - state.lastAgentAudioEndTime < 450) {
-      return;
-    }
-
-    let interimTranscript = "";
-    let finalTranscript = "";
-
-    for (let i = event.resultIndex; i < event.results.length; ++i) {
-      const piece = event.results[i][0].transcript;
-      if (event.results[i].isFinal) {
-        finalTranscript += piece;
-      } else {
-        interimTranscript += piece;
+    if (ratio <= 1.001 && ratio >= 0.999) {
+      for (let i = 0; i < channel.length; i++) {
+        const s = Math.max(-1, Math.min(1, channel[i]));
+        this._buffer[this._offset++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        if (this._offset >= this._chunkSize) {
+          const out = this._buffer;
+          this.port.postMessage(out.buffer, [out.buffer]);
+          this._buffer = new Int16Array(this._chunkSize);
+          this._offset = 0;
+        }
       }
-    }
-
-    const currentText = (finalTranscript || interimTranscript).trim();
-
-    if (currentText) {
-      const normalized = currentText.toLowerCase().replace(/[^\w\s\u0900-\u097F]/g, "").replace(/\s+/g, " ");
-      
-      // If this hypothesis is identical to the one just committed within 4.5s, ignore it completely!
-      if (normalized === state.lastCommittedText && (Date.now() - state.lastCommittedTime) < 4500) {
-        return;
+    } else {
+      while (this._resamplePos < channel.length) {
+        const idx = Math.floor(this._resamplePos);
+        const frac = this._resamplePos - idx;
+        const s0 = channel[idx];
+        const s1 = idx + 1 < channel.length ? channel[idx + 1] : s0;
+        const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
+        this._buffer[this._offset++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+        if (this._offset >= this._chunkSize) {
+          const out = this._buffer;
+          this.port.postMessage(out.buffer, [out.buffer]);
+          this._buffer = new Int16Array(this._chunkSize);
+          this._offset = 0;
+        }
+        this._resamplePos += ratio;
       }
-
-      state.currentLiveText = currentText;
-      state.userSpokenRecently = true;
-      state.lastSpeechTime = Date.now();
-
-      // 1. Immediately write into the input textbox as words are spoken
-      const inputEl = document.getElementById("chat-text-input");
-      if (inputEl) {
-        inputEl.value = currentText;
-      }
-
-      const statusText = document.getElementById("mic-status-text");
-      if (statusText && state.micActive) {
-        statusText.textContent = "I'm listening...";
-      }
-
-      // 2. High-speed Silence Timer: Senses end-of-speech within 260ms
-      clearTimeout(state.vadSilenceTimeout);
-      state.vadSilenceTimeout = setTimeout(() => {
-        triggerSilenceCommit();
-      }, 260);
+      this._resamplePos -= channel.length;
     }
-  };
-
-  recognition.onerror = (event) => {
-    if (event.error !== "no-speech") {
-      console.warn("[Recognition Error]:", event.error);
-    }
-  };
-
-  recognition.onend = () => {
-    state.speechRecognitionActive = false;
-    // Mic should NEVER stop working: restart automatically
-    if (state.micActive) {
-      try {
-        recognition.start();
-      } catch (e) {}
-    }
-  };
-
-  state.recognition = recognition;
-  updateRecognitionLanguage();
-}
-
-function updateRecognitionLanguage() {
-  if (!state.recognition) return;
-  const langMap = {
-    astra: "en-US",
-    marsh: "en-US",
-    nadi: "hi-IN",
-    luz: "es-ES",
-    aurelie: "fr-FR",
-    greta: "de-DE"
-  };
-  state.recognition.lang = langMap[state.selectedVoice] || "en-US";
-}
-
-// ----------------------------------------------------------------------------
-// Single Unified Silence Commit Trigger
-// ----------------------------------------------------------------------------
-function triggerSilenceCommit() {
-  if (
-    !state.userSpokenRecently ||
-    !state.currentLiveText.trim() ||
-    state.isProcessingTurn
-  ) {
-    return;
+    return true;
   }
-  const textToCommit = state.currentLiveText.trim();
-  state.userSpokenRecently = false;
-  state.currentLiveText = "";
-  clearTimeout(state.vadSilenceTimeout);
-  commitVoiceTurn(textToCommit);
 }
+registerProcessor("pcm16-capture-processor", Pcm16CaptureProcessor);
+`;
 
-// ----------------------------------------------------------------------------
-// High-Frequency Audio VAD Loop (60 FPS): Senses speech stop within 240ms!
-// ----------------------------------------------------------------------------
 function runAudioVisualizerLoop() {
   if (!state.micActive || !state.analyser) return;
 
@@ -352,151 +280,143 @@ function runAudioVisualizerLoop() {
     levelBar.style.width = `${pct}%`;
   }
 
-  // Live waveform animation on the Aarvi orb
   const waveBars = document.querySelectorAll(".wave-bar");
   if (waveBars.length > 0 && state.micActive) {
     waveBars.forEach((bar, idx) => {
       const factor = Math.sin((idx / (waveBars.length - 1)) * Math.PI);
-      const h = Math.max(5, Math.round(5 + (pct * 0.35 * factor)));
+      const h = Math.max(5, Math.round(5 + pct * 0.35 * factor));
       bar.style.height = `${h}px`;
       bar.style.borderRadius = h > 6 ? "9999px" : "50%";
     });
   }
 
-  const now = Date.now();
-
-  // Speech energy threshold
-  if (pct > 12) {
-    if (state.agentAudioPlaying) {
-      interruptAgentSpeech();
-    }
-    state.userSpokenRecently = true;
-    state.lastSpeechTime = now;
-  } else {
-    // End-of-speech sensing via audio level: 240ms silence after speech
-    if (
-      state.userSpokenRecently &&
-      state.currentLiveText.trim().length > 0 &&
-      !state.isProcessingTurn &&
-      now - state.lastSpeechTime >= 240
-    ) {
-      triggerSilenceCommit();
-    }
-  }
-
   requestAnimationFrame(runAudioVisualizerLoop);
 }
 
-// Commit turn to backend and play response immediately
-async function commitVoiceTurn(spokenText) {
-  if (!spokenText) return;
-  const rawText = spokenText.trim();
-  const normalized = rawText.toLowerCase().replace(/[^\w\s\u0900-\u097F]/g, "").replace(/\s+/g, " ");
+function sendPlaybackState(isPlaying) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    try {
+      state.ws.send(JSON.stringify({ type: "playback_state", playing: isPlaying }));
+    } catch (e) {}
+  }
+}
 
-  if (!normalized) return;
-
-  const now = Date.now();
-
-  // Strict deduplication: prevent identical phrase commits within 4.5s
-  if (normalized === state.lastCommittedText && (now - state.lastCommittedTime) < 4500) {
-    console.log("Suppressed duplicate utterance:", rawText);
+function handleVoiceSocketMessage(rawData) {
+  let data;
+  try {
+    data = JSON.parse(rawData);
+  } catch (e) {
     return;
   }
-
-  if (state.isProcessingTurn) {
-    console.log("Turn already processing, skipping duplicate:", rawText);
-    return;
-  }
-
-  state.isProcessingTurn = true;
-  state.lastCommittedText = normalized;
-  state.lastCommittedTime = now;
-  state.currentLiveText = "";
-  state.userSpokenRecently = false;
-  clearTimeout(state.vadSilenceTimeout);
-
-  // Clear input box
-  const inputEl = document.getElementById("chat-text-input");
-  if (inputEl) inputEl.value = "";
-
-  // Append user message immediately - EXACTLY ONCE
-  appendChatTurn("user", rawText);
 
   const statusText = document.getElementById("mic-status-text");
-  if (statusText) statusText.textContent = "Synthesizing response...";
+  const inputEl = document.getElementById("chat-text-input");
 
-  try {
-    const response = await fetch("/api/concierge/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text: rawText,
-        voice: state.selectedVoice,
-        language: state.selectedLanguage,
-        session_id: "default_session"
-      })
-    });
+  switch (data.type) {
+    case "transcript": {
+      const text = (data.text || "").trim();
+      if (!data.is_final) {
+        if (inputEl && text) {
+          inputEl.value = text;
+        }
+        if (statusText && state.micActive && !state.agentAudioPlaying) {
+          statusText.textContent = "I'm listening...";
+        }
+      } else {
+        if (inputEl) {
+          inputEl.value = "";
+        }
+        if (text) {
+          if (state.agentAudioPlaying || state.audioDecodeQueue.length > 0) {
+            interruptAgentSpeech();
+          }
+          if (state.activePlaybackTurnSeq !== null) {
+            state.minValidTurnSeq = Math.max(state.minValidTurnSeq, state.activePlaybackTurnSeq + 1);
+          }
+          state.activeAgentTurn = null;
+          appendChatTurn("user", text);
+          if (statusText && state.micActive) {
+            statusText.textContent = "Synthesizing response...";
+          }
+        }
+      }
+      break;
+    }
 
-    const data = await response.json();
-    if (response.ok && data.agent_reply) {
-      // Dynamically switch voice/model and top bar language pill
+    case "barge_in": {
+      if (typeof data.min_turn_seq === "number") {
+        state.minValidTurnSeq = Math.max(state.minValidTurnSeq, data.min_turn_seq);
+      } else if (state.activePlaybackTurnSeq !== null) {
+        state.minValidTurnSeq = Math.max(state.minValidTurnSeq, state.activePlaybackTurnSeq + 1);
+      }
+      interruptAgentSpeech();
+      state.activeAgentTurn = null;
+      break;
+    }
+
+    case "audio_chunk": {
+      // Discard stale TTS chunks from interrupted or superseded turns
+      if (typeof data.turn_seq === "number" && data.turn_seq < state.minValidTurnSeq) {
+        break;
+      }
+      if (typeof data.turn_seq === "number") {
+        state.activePlaybackTurnSeq = data.turn_seq;
+      }
+
       if (data.detected_language || data.speaker) {
         applyDetectedLanguage(data.detected_language, data.speaker);
       }
 
-      appendChatTurn("agent", data.agent_reply, data.latency, data.speaker);
+      const chunkText = (data.text || "").trim();
+      if (chunkText) {
+        upsertStreamingAgentTurn(data.turn_id, chunkText, data.latency, data.speaker);
+      } else if (data.latency && state.activeAgentTurn) {
+        updateTurnTelemetry(state.activeAgentTurn.telemetryEl, data.latency);
+      }
 
-      // Play audio response immediately from Rime Coda
       if (data.audio_base64) {
-        playAgentAudio(data.audio_base64);
-      } else {
-        if (state.micActive && statusText) {
-          statusText.textContent = "Listening continuously... (Speak anytime)";
+        enqueueAgentAudio(data.audio_base64);
+      }
+      break;
+    }
+
+    case "turn_complete": {
+      if (typeof data.turn_seq === "number" && data.turn_seq < state.minValidTurnSeq) {
+        break;
+      }
+      if (data.detected_language || data.speaker) {
+        applyDetectedLanguage(data.detected_language, data.speaker);
+      }
+      if (state.activeAgentTurn && data.latency) {
+        updateTurnTelemetry(state.activeAgentTurn.telemetryEl, data.latency);
+        const lastTurn = state.chatTurns[state.chatTurns.length - 1];
+        if (lastTurn && lastTurn.role === "agent") {
+          lastTurn.latency = data.latency;
         }
+      } else if (!state.activeAgentTurn && data.text) {
+        appendChatTurn("agent", data.text, data.latency, data.speaker);
       }
-    } else {
-      if (state.micActive && statusText) {
-        statusText.textContent = "Listening continuously... (Speak anytime)";
+      state.activeAgentTurn = null;
+
+      if (!state.agentAudioPlaying && state.audioDecodeQueue.length === 0 && statusText) {
+        statusText.textContent = state.micActive ? "I'm listening..." : "How can I help you today?";
       }
+      break;
     }
-  } catch (err) {
-    console.error("[Commit Turn Error]:", err);
-    if (state.micActive && statusText) {
-      statusText.textContent = "Listening continuously... (Speak anytime)";
+
+    case "error": {
+      console.warn("[Voice WebSocket Error]:", data.message);
+      if (statusText && state.micActive) {
+        statusText.textContent = data.message || "Voice connection issue";
+      }
+      break;
     }
-  } finally {
-    // 400ms grace period lock to prevent Chrome's trailing isFinal event from re-triggering
-    setTimeout(() => {
-      state.isProcessingTurn = false;
-    }, 400);
+
+    default:
+      break;
   }
 }
 
-// Interrupt agent audio instantly (barge-in)
-function interruptAgentSpeech() {
-  if (state.activeAudioElement) {
-    try {
-      state.activeAudioElement.pause();
-      state.activeAudioElement.currentTime = 0;
-    } catch (e) {}
-  }
-  state.lastAgentAudioEndTime = Date.now();
-  state.agentAudioPlaying = false;
-  state.activeAudioElement = null;
-
-  const micBtn = document.getElementById("big-mic-btn");
-  if (micBtn) {
-    micBtn.classList.remove("speaking");
-    micBtn.classList.add("recording");
-  }
-
-  const statusText = document.getElementById("mic-status-text");
-  if (statusText) {
-    statusText.textContent = "Interrupted. Listening to you...";
-  }
-}
-
-// Toggle continuous mic on/off when user taps the Big Circle
 async function toggleContinuousMic() {
   if (state.micActive) {
     stopContinuousMic();
@@ -506,55 +426,198 @@ async function toggleContinuousMic() {
 }
 
 async function startContinuousMic() {
-  state.micActive = true;
+  if (state.micActive || state.wsConnecting) return;
 
   const micBtn = document.getElementById("big-mic-btn");
   const ring = document.getElementById("visualizer-ring");
   const statusText = document.getElementById("mic-status-text");
   const levelContainer = document.getElementById("speech-level-container");
 
-  micBtn.classList.add("recording");
-  ring.classList.add("active");
-  levelContainer.classList.add("visible");
-  statusText.textContent = "I'm listening...";
+  state.micActive = true;
+  state.wsConnecting = true;
 
-  // 1. Start Web Speech Recognition
-  if (state.recognition) {
-    updateRecognitionLanguage();
-    try {
-      state.recognition.start();
-    } catch (e) {}
-  }
+  if (micBtn) micBtn.classList.add("recording");
+  if (ring) ring.classList.add("active");
+  if (levelContainer) levelContainer.classList.add("visible");
+  if (statusText) statusText.textContent = "Connecting voice stream...";
 
-  // 2. Start Web Audio Analyzer for 60fps instant VAD
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    // Prepare playback AudioContext on user gesture so queued WAV chunks play immediately
+    ensurePlaybackAudioContext();
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
+
+    if (!state.micActive) {
+      stream.getTracks().forEach((t) => t.stop());
+      state.wsConnecting = false;
+      return;
+    }
     state.mediaStream = stream;
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    state.audioContext = new AudioCtx();
-    const source = state.audioContext.createMediaStreamSource(stream);
-    state.analyser = state.audioContext.createAnalyser();
-    state.analyser.fftSize = 256;
-    source.connect(state.analyser);
+    const captureCtx = new AudioCtx();
+    if (captureCtx.state === "suspended") {
+      await captureCtx.resume();
+    }
+    state.audioContext = captureCtx;
+
+    const source = captureCtx.createMediaStreamSource(stream);
+    const analyser = captureCtx.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+    state.analyser = analyser;
 
     runAudioVisualizerLoop();
+
+    // Prefer AudioWorkletNode (PCM16 @ 16kHz), fallback to MediaRecorder (100ms WebM)
+    let useWorklet = false;
+    if (captureCtx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+      try {
+        const blob = new Blob([PCM16_WORKLET_CODE], { type: "application/javascript" });
+        state.workletBlobUrl = URL.createObjectURL(blob);
+        await captureCtx.audioWorklet.addModule(state.workletBlobUrl);
+        useWorklet = true;
+      } catch (workletErr) {
+        console.warn("AudioWorklet unavailable, falling back to MediaRecorder:", workletErr);
+        useWorklet = false;
+      }
+    }
+
+    if (!state.micActive) {
+      stopContinuousMic();
+      return;
+    }
+
+    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const params = new URLSearchParams({ voice: state.selectedVoice });
+    if (useWorklet) {
+      params.set("encoding", "linear16");
+      params.set("sample_rate", "16000");
+      params.set("channels", "1");
+    }
+    const wsUrl = `${wsProtocol}//${location.host}/ws/voice?${params.toString()}`;
+
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+    state.ws = ws;
+
+    ws.onopen = () => {
+      state.wsConnecting = false;
+      if (!state.micActive || state.ws !== ws) {
+        try { ws.close(); } catch (e) {}
+        return;
+      }
+
+      if (statusText) statusText.textContent = "I'm listening...";
+
+      if (useWorklet) {
+        const workletNode = new AudioWorkletNode(captureCtx, "pcm16-capture-processor");
+        const silentGain = captureCtx.createGain();
+        silentGain.gain.value = 0;
+
+        workletNode.port.onmessage = (event) => {
+          if (state.micActive && state.ws === ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(event.data);
+          }
+        };
+
+        source.connect(workletNode);
+        workletNode.connect(silentGain);
+        silentGain.connect(captureCtx.destination);
+
+        state.workletNode = workletNode;
+        state.silentGainNode = silentGain;
+      } else {
+        const mimeOptions = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? { mimeType: "audio/webm;codecs=opus" }
+          : { mimeType: "audio/webm" };
+        const recorder = new MediaRecorder(stream, mimeOptions);
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0 && state.micActive && state.ws === ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(e.data);
+          }
+        };
+        recorder.start(100);
+        state.mediaRecorder = recorder;
+      }
+    };
+
+    ws.onmessage = (event) => {
+      if (typeof event.data === "string") {
+        handleVoiceSocketMessage(event.data);
+      }
+    };
+
+    ws.onerror = (err) => {
+      console.warn("WebSocket error:", err);
+      state.wsConnecting = false;
+    };
+
+    ws.onclose = () => {
+      state.wsConnecting = false;
+      if (state.ws === ws) {
+        state.ws = null;
+      }
+      if (state.micActive) {
+        stopContinuousMic();
+      }
+    };
   } catch (err) {
-    console.warn("Web Audio Analyser error:", err);
+    console.error("Failed to start continuous mic:", err);
+    state.wsConnecting = false;
+    stopContinuousMic();
+    if (statusText) {
+      statusText.textContent = "Microphone access required.";
+    }
   }
 }
 
 function stopContinuousMic() {
   state.micActive = false;
-  state.userSpokenRecently = false;
-  clearTimeout(state.vadSilenceTimeout);
+  state.wsConnecting = false;
 
-  if (state.recognition) {
-    try { state.recognition.stop(); } catch (e) {}
+  if (state.mediaRecorder) {
+    try {
+      if (state.mediaRecorder.state !== "inactive") {
+        state.mediaRecorder.stop();
+      }
+    } catch (e) {}
+    state.mediaRecorder = null;
+  }
+
+  if (state.workletNode) {
+    try {
+      state.workletNode.port.onmessage = null;
+      state.workletNode.disconnect();
+    } catch (e) {}
+    state.workletNode = null;
+  }
+
+  if (state.silentGainNode) {
+    try { state.silentGainNode.disconnect(); } catch (e) {}
+    state.silentGainNode = null;
+  }
+
+  if (state.workletBlobUrl) {
+    try { URL.revokeObjectURL(state.workletBlobUrl); } catch (e) {}
+    state.workletBlobUrl = null;
+  }
+
+  if (state.ws) {
+    const wsToClose = state.ws;
+    state.ws = null;
+    try { wsToClose.close(); } catch (e) {}
   }
 
   if (state.mediaStream) {
-    state.mediaStream.getTracks().forEach(t => t.stop());
+    state.mediaStream.getTracks().forEach((t) => t.stop());
     state.mediaStream = null;
   }
 
@@ -562,83 +625,259 @@ function stopContinuousMic() {
     try { state.audioContext.close(); } catch (e) {}
     state.audioContext = null;
   }
+  state.analyser = null;
+
+  interruptAgentSpeech();
 
   const micBtn = document.getElementById("big-mic-btn");
   const ring = document.getElementById("visualizer-ring");
   const statusText = document.getElementById("mic-status-text");
   const levelContainer = document.getElementById("speech-level-container");
 
-  micBtn.classList.remove("recording", "speaking");
-  ring.classList.remove("active");
-  levelContainer.classList.remove("visible");
-  statusText.textContent = "How can I help you today?";
+  if (micBtn) micBtn.classList.remove("recording", "speaking");
+  if (ring) ring.classList.remove("active");
+  if (levelContainer) levelContainer.classList.remove("visible");
+  if (statusText) statusText.textContent = "How can I help you today?";
 
   const waveBars = document.querySelectorAll(".wave-bar");
-  waveBars.forEach(bar => {
+  waveBars.forEach((bar) => {
     bar.style.height = "5px";
     bar.style.borderRadius = "50%";
   });
 }
 
-// Play Agent Audio immediately with interruption support
-function playAgentAudio(base64Audio) {
-  if (state.activeAudioElement) {
-    try {
-      state.activeAudioElement.pause();
-      state.activeAudioElement.currentTime = 0;
-    } catch (e) {}
+// ============================================================================
+// Sequential Gapless Audio Playback Queue & Instant Barge-In
+// ============================================================================
+
+function ensurePlaybackAudioContext() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!state.playbackAudioContext || state.playbackAudioContext.state === "closed") {
+    state.playbackAudioContext = new AudioCtx();
   }
+  if (state.playbackAudioContext.state === "suspended") {
+    state.playbackAudioContext.resume().catch(() => {});
+  }
+  return state.playbackAudioContext;
+}
 
-  const audio = new Audio("data:audio/wav;base64," + base64Audio);
-  state.activeAudioElement = audio;
-  state.agentAudioPlaying = true;
+function base64ToArrayBuffer(base64) {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
 
-  const micBtn = document.getElementById("big-mic-btn");
-  if (micBtn) micBtn.classList.add("speaking");
+function enqueueAgentAudio(base64Audio) {
+  if (!base64Audio) return;
+  try {
+    const arrayBuffer = base64ToArrayBuffer(base64Audio);
+    state.audioDecodeQueue.push({
+      arrayBuffer,
+      base64Audio,
+      gen: state.playbackGeneration,
+    });
+    processAudioQueue();
+  } catch (err) {
+    console.warn("Failed to queue audio chunk:", err);
+  }
+}
 
-  const statusText = document.getElementById("mic-status-text");
-  if (statusText) statusText.textContent = "Speaking...";
+async function processAudioQueue() {
+  if (state.isDecodingAudio) return;
+  state.isDecodingAudio = true;
 
-  audio.onended = () => {
-    state.lastAgentAudioEndTime = Date.now();
-    state.agentAudioPlaying = false;
-    state.activeAudioElement = null;
-    if (micBtn) micBtn.classList.remove("speaking");
-    if (state.micActive && statusText) {
-      statusText.textContent = "I'm listening...";
-    } else if (statusText) {
-      statusText.textContent = "How can I help you today?";
+  try {
+    while (state.audioDecodeQueue.length > 0) {
+      const item = state.audioDecodeQueue.shift();
+      if (!item || item.gen !== state.playbackGeneration) {
+        continue;
+      }
+
+      try {
+        const ctx = ensurePlaybackAudioContext();
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+        const audioBuffer = await ctx.decodeAudioData(item.arrayBuffer);
+
+        if (item.gen !== state.playbackGeneration) {
+          continue;
+        }
+
+        const source = ctx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(ctx.destination);
+
+        const now = ctx.currentTime;
+        const startAt = Math.max(now + 0.005, state.nextAudioStartTime);
+        state.nextAudioStartTime = startAt + audioBuffer.duration;
+
+        state.activeAudioSources.push(source);
+
+        if (!state.agentAudioPlaying) {
+          state.agentAudioPlaying = true;
+          sendPlaybackState(true);
+          const micBtn = document.getElementById("big-mic-btn");
+          if (micBtn) micBtn.classList.add("speaking");
+          const statusText = document.getElementById("mic-status-text");
+          if (statusText) statusText.textContent = "Speaking...";
+        }
+
+        source.onended = () => {
+          state.activeAudioSources = state.activeAudioSources.filter((s) => s !== source);
+          if (
+            item.gen === state.playbackGeneration &&
+            state.activeAudioSources.length === 0 &&
+            state.audioDecodeQueue.length === 0 &&
+            !state.isDecodingAudio
+          ) {
+            onPlaybackQueueDrained();
+          }
+        };
+
+        source.start(startAt);
+      } catch (decodeErr) {
+        console.warn("Web Audio decode error, using fallback Audio element:", decodeErr);
+        if (item.gen === state.playbackGeneration) {
+          await playFallbackAudioElement(item.base64Audio, item.gen);
+        }
+      }
     }
-  };
-
-  audio.onerror = () => {
-    state.lastAgentAudioEndTime = Date.now();
-    state.agentAudioPlaying = false;
-    state.activeAudioElement = null;
-    if (micBtn) micBtn.classList.remove("speaking");
-    if (state.micActive && statusText) {
-      statusText.textContent = "Listening continuously... (Speak anytime)";
+  } finally {
+    state.isDecodingAudio = false;
+    if (state.activeAudioSources.length === 0 && state.audioDecodeQueue.length === 0 && !state.activeFallbackAudio) {
+      onPlaybackQueueDrained();
     }
-  };
+  }
+}
 
-  audio.play().catch(err => {
-    console.warn("Audio autoplay error:", err);
-    state.lastAgentAudioEndTime = Date.now();
-    state.agentAudioPlaying = false;
-    if (micBtn) micBtn.classList.remove("speaking");
+function playFallbackAudioElement(base64Audio, gen) {
+  return new Promise((resolve) => {
+    if (gen !== state.playbackGeneration) {
+      resolve();
+      return;
+    }
+    const audio = new Audio("data:audio/wav;base64," + base64Audio);
+    state.activeFallbackAudio = audio;
+    if (!state.agentAudioPlaying) {
+      state.agentAudioPlaying = true;
+      sendPlaybackState(true);
+      const micBtn = document.getElementById("big-mic-btn");
+      if (micBtn) micBtn.classList.add("speaking");
+      const statusText = document.getElementById("mic-status-text");
+      if (statusText) statusText.textContent = "Speaking...";
+    }
+    const finish = () => {
+      if (state.activeFallbackAudio === audio) {
+        state.activeFallbackAudio = null;
+      }
+      resolve();
+    };
+    audio.onended = finish;
+    audio.onerror = finish;
+    audio.play().catch(finish);
   });
 }
 
-// Text Input Handling
-async function handleTextSubmit(e) {
-  if (e) e.preventDefault();
-  const inputEl = document.getElementById("chat-text-input");
-  const text = inputEl.value.trim();
-  if (!text) return false;
+function onPlaybackQueueDrained() {
+  state.agentAudioPlaying = false;
+  state.nextAudioStartTime = 0;
+  sendPlaybackState(false);
 
-  inputEl.value = "";
+  const micBtn = document.getElementById("big-mic-btn");
+  if (micBtn) micBtn.classList.remove("speaking");
+
+  const statusText = document.getElementById("mic-status-text");
+  if (statusText) {
+    statusText.textContent = state.micActive ? "I'm listening..." : "How can I help you today?";
+  }
+}
+
+function interruptAgentSpeech() {
+  state.playbackGeneration += 1;
+  state.audioDecodeQueue = [];
+  state.nextAudioStartTime = 0;
+
+  for (const source of state.activeAudioSources) {
+    try {
+      source.onended = null;
+      source.stop(0);
+      source.disconnect();
+    } catch (e) {}
+  }
+  state.activeAudioSources = [];
+
+  if (state.activeFallbackAudio) {
+    try {
+      state.activeFallbackAudio.pause();
+      state.activeFallbackAudio.currentTime = 0;
+    } catch (e) {}
+    state.activeFallbackAudio = null;
+  }
+
+  const wasPlaying = state.agentAudioPlaying;
+  state.agentAudioPlaying = false;
+  if (wasPlaying) {
+    sendPlaybackState(false);
+  }
+
+  const micBtn = document.getElementById("big-mic-btn");
+  if (micBtn) {
+    micBtn.classList.remove("speaking");
+    if (state.micActive) {
+      micBtn.classList.add("recording");
+    }
+  }
+
+  const statusText = document.getElementById("mic-status-text");
+  if (statusText) {
+    statusText.textContent = state.micActive ? "Interrupted. Listening to you..." : "How can I help you today?";
+  }
+}
+
+// ============================================================================
+// Text Input & Quick Service Hints (WebSocket primary, REST fallback)
+// ============================================================================
+
+async function sendConciergeMessage(rawText) {
+  const text = (rawText || "").trim();
+  if (!text) return;
+
+  ensurePlaybackAudioContext();
+
+  const inputEl = document.getElementById("chat-text-input");
+  if (inputEl) inputEl.value = "";
+
+  if (state.agentAudioPlaying) {
+    interruptAgentSpeech();
+  }
+
+  if (state.activePlaybackTurnSeq !== null) {
+    state.minValidTurnSeq = Math.max(state.minValidTurnSeq, state.activePlaybackTurnSeq + 1);
+  }
+  state.activeAgentTurn = null;
   appendChatTurn("user", text);
 
+  const statusText = document.getElementById("mic-status-text");
+  if (statusText) statusText.textContent = "Synthesizing response...";
+
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(
+      JSON.stringify({
+        type: "text_input",
+        text: text,
+        voice: state.selectedVoice,
+        language: state.selectedLanguage,
+      })
+    );
+    return;
+  }
+
+  // Fallback to REST /api/concierge/chat when mic WebSocket is closed
   try {
     const response = await fetch("/api/concierge/chat", {
       method: "POST",
@@ -647,8 +886,8 @@ async function handleTextSubmit(e) {
         text: text,
         voice: state.selectedVoice,
         language: state.selectedLanguage,
-        session_id: "default_session"
-      })
+        session_id: "default_session",
+      }),
     });
 
     const data = await response.json();
@@ -658,45 +897,110 @@ async function handleTextSubmit(e) {
       }
       appendChatTurn("agent", data.agent_reply, data.latency, data.speaker);
       if (data.audio_base64) {
-        playAgentAudio(data.audio_base64);
+        enqueueAgentAudio(data.audio_base64);
+      } else if (statusText) {
+        statusText.textContent = "How can I help you today?";
       }
+    } else if (statusText) {
+      statusText.textContent = "How can I help you today?";
     }
   } catch (err) {
     console.error("Text chat error:", err);
+    if (statusText) {
+      statusText.textContent = "How can I help you today?";
+    }
   }
+}
+
+async function handleTextSubmit(e) {
+  if (e) e.preventDefault();
+  const inputEl = document.getElementById("chat-text-input");
+  const text = inputEl ? inputEl.value.trim() : "";
+  if (!text) return false;
+  await sendConciergeMessage(text);
   return false;
 }
 
-// Quick Service Hints Execution (e.g. Flight to Mumbai, Book a Cab, etc.)
 async function executeQuickHint(hintText) {
   if (!hintText) return;
 
-  // Switch to Live Concierge tab if on another tab
   if (state.activeTab !== "live-concierge") {
     switchTab("live-concierge");
   }
 
-  // Visual update in chat input field
-  const inputEl = document.getElementById("chat-text-input");
-  if (inputEl) {
-    inputEl.value = hintText;
-  }
-
-  // Stop any currently playing speech immediately
-  if (state.agentAudioPlaying) {
-    interruptAgentSpeech();
-  }
-
-  // Reset deduplication locks so hint fires immediately every time
-  state.lastCommittedText = "";
-  state.lastCommittedTime = 0;
-  state.isProcessingTurn = false;
-
-  // Trigger turn through full-duplex voice concierge pipeline
-  await commitVoiceTurn(hintText);
+  await sendConciergeMessage(hintText);
 }
 
-// Append chat turn matching the exact screenshot layout
+// ============================================================================
+// Chat Stream & Telemetry Rendering
+// ============================================================================
+
+function formatTelemetryParts(latency, telemetryEl) {
+  telemetryEl.innerHTML = "";
+  if (!latency) return;
+
+  const latencyBadge = document.createElement("span");
+  latencyBadge.className = "latency-badge";
+  const totalVal = latency.total_ms !== undefined && latency.total_ms !== null ? latency.total_ms : 0;
+  latencyBadge.textContent = `Latency: ${totalVal}ms`;
+  telemetryEl.appendChild(latencyBadge);
+
+  const breakdown = document.createElement("span");
+  breakdown.className = "sub-latency-item";
+  const parts = [];
+  if (latency.stt_ms !== undefined && latency.stt_ms !== null) {
+    parts.push(`STT: ${latency.stt_ms}ms`);
+  }
+  if (latency.llm_ttft_ms !== undefined && latency.llm_ttft_ms !== null) {
+    parts.push(`LLM TTFT: ${latency.llm_ttft_ms}ms`);
+  } else if (latency.llm_ms !== undefined && latency.llm_ms !== null) {
+    parts.push(`LLM: ${latency.llm_ms}ms`);
+  }
+  if (latency.tts_ms !== undefined && latency.tts_ms !== null) {
+    parts.push(`TTS: ${latency.tts_ms}ms`);
+  }
+  breakdown.textContent = parts.length > 0 ? `(${parts.join(" | ")})` : "";
+  telemetryEl.appendChild(breakdown);
+}
+
+function updateTurnTelemetry(telemetryEl, latency) {
+  if (!telemetryEl || !latency) return;
+  formatTelemetryParts(latency, telemetryEl);
+}
+
+function upsertStreamingAgentTurn(turnId, clauseText, latency = null, speaker = null) {
+  const stream = document.getElementById("chat-stream");
+  if (!state.activeAgentTurn || (turnId && state.activeAgentTurn.turnId !== turnId)) {
+    const entry = appendChatTurn("agent", clauseText, latency, speaker);
+    state.activeAgentTurn = {
+      turnId: turnId || `turn_${Date.now()}`,
+      turnDiv: entry.turnDiv,
+      bubble: entry.bubble,
+      telemetryEl: entry.telemetryEl,
+      textParts: [clauseText],
+    };
+    return;
+  }
+
+  state.activeAgentTurn.textParts.push(clauseText);
+  const fullText = state.activeAgentTurn.textParts.join(" ");
+  state.activeAgentTurn.bubble.textContent = fullText;
+
+  if (latency && state.activeAgentTurn.telemetryEl) {
+    updateTurnTelemetry(state.activeAgentTurn.telemetryEl, latency);
+  }
+
+  const lastTurn = state.chatTurns[state.chatTurns.length - 1];
+  if (lastTurn && lastTurn.role === "agent") {
+    lastTurn.text = fullText;
+    if (latency) lastTurn.latency = latency;
+  }
+
+  if (stream) {
+    stream.scrollTop = stream.scrollHeight;
+  }
+}
+
 function appendChatTurn(role, text, latency = null, speaker = null) {
   const stream = document.getElementById("chat-stream");
   const turnDiv = document.createElement("div");
@@ -707,25 +1011,14 @@ function appendChatTurn(role, text, latency = null, speaker = null) {
   bubble.textContent = text;
   turnDiv.appendChild(bubble);
 
-  // If agent reply, render the latency badge pill and sub-metrics exactly as in Image 1
-  if (role === "agent" && latency) {
-    const telemetry = document.createElement("div");
-    telemetry.className = "turn-telemetry";
-
-    const latencyBadge = document.createElement("span");
-    latencyBadge.className = "latency-badge";
-    latencyBadge.textContent = `Latency: ${latency.total_ms || 1494.7}ms`;
-    telemetry.appendChild(latencyBadge);
-
-    const breakdown = document.createElement("span");
-    breakdown.className = "sub-latency-item";
-    const sttStr = latency.stt_ms ? `STT: ${latency.stt_ms}ms | ` : "";
-    const llmStr = latency.llm_ttft_ms ? `LLM TTFT: ${latency.llm_ttft_ms}ms | ` : (latency.llm_ms ? `LLM: ${latency.llm_ms}ms | ` : "");
-    const ttsStr = latency.tts_ms ? `TTS: ${latency.tts_ms}ms` : "";
-    breakdown.textContent = `(${sttStr}${llmStr}${ttsStr})`;
-    telemetry.appendChild(breakdown);
-
-    turnDiv.appendChild(telemetry);
+  let telemetryEl = null;
+  if (role === "agent") {
+    telemetryEl = document.createElement("div");
+    telemetryEl.className = "turn-telemetry";
+    if (latency) {
+      formatTelemetryParts(latency, telemetryEl);
+    }
+    turnDiv.appendChild(telemetryEl);
   }
 
   stream.appendChild(turnDiv);
@@ -733,6 +1026,8 @@ function appendChatTurn(role, text, latency = null, speaker = null) {
 
   state.chatTurns.push({ role, text, latency, timestamp: new Date().toISOString() });
   updateTurnCounter();
+
+  return { turnDiv, bubble, telemetryEl };
 }
 
 function updateTurnCounter() {
@@ -744,9 +1039,15 @@ function updateTurnCounter() {
 
 function clearConciergeChat() {
   const stream = document.getElementById("chat-stream");
-  stream.innerHTML = "";
+  if (stream) stream.innerHTML = "";
   state.chatTurns = [];
+  state.activeAgentTurn = null;
   updateTurnCounter();
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    try {
+      state.ws.send(JSON.stringify({ type: "clear_history" }));
+    } catch (e) {}
+  }
 }
 
 // ============================================================================
@@ -757,7 +1058,7 @@ const ANNOUNCEMENT_PRESETS = {
   flight: "Attention passengers on Flight SG 402 to Mumbai. Boarding is now commencing at Gate number 14. Please keep your boarding passes ready.",
   taxi: "Your Apex executive cab has arrived at Terminal 3, Pillar number 7. Vehicle registration number is DL 01 AB 4921.",
   hotel: "Welcome to The Grand Apex Resort. Your presidential suite on the ninth floor is prepared for check-in. Our concierge team is at your service.",
-  hindi: "यात्रीगण कृपया ध्यान दें। गाड़ी संख्या 12004 नई दिल्ली से लखनऊ जाने वाली शताब्दी एक्सप्रेस प्लेटफार्म संख्या 4 पर आ रही है।"
+  hindi: "यात्रीगण कृपया ध्यान दें। गाड़ी संख्या 12004 नई दिल्ली से लखनऊ जाने वाली शताब्दी एक्सप्रेस प्लेटफार्म संख्या 4 पर आ रही है।",
 };
 
 function loadAnnouncementPreset(key) {
@@ -792,8 +1093,8 @@ async function synthesizeAnnouncement() {
         text: text,
         speaker: voice,
         model: model,
-        speed_alpha: speed
-      })
+        speed_alpha: speed,
+      }),
     });
 
     const data = await res.json();
@@ -856,7 +1157,7 @@ async function startDedicatedTranscriber() {
         const blob = new Blob(state.transcriberChunks, { type: "audio/webm" });
         await sendToTranscriber(blob);
       }
-      stream.getTracks().forEach(t => t.stop());
+      stream.getTracks().forEach((t) => t.stop());
     };
 
     state.transcriberRecorder.start(100);
@@ -888,7 +1189,7 @@ async function sendToTranscriber(blob) {
   try {
     const res = await fetch("/api/stt/transcribe", {
       method: "POST",
-      body: formData
+      body: formData,
     });
 
     const data = await res.json();
@@ -925,7 +1226,8 @@ function copyTranscriptionText() {
 function clearTranscriptionText() {
   document.getElementById("transcription-text-content").textContent = "";
   document.getElementById("transcriber-empty-hint").style.display = "block";
-  document.getElementById("transcriber-empty-hint").textContent = "Start speaking with the microphone or click below to start a dedicated transcription capture session.";
+  document.getElementById("transcriber-empty-hint").textContent =
+    "Start speaking with the microphone or click below to start a dedicated transcription capture session.";
   document.getElementById("stt-word-count").textContent = "0 words";
 }
 
@@ -937,7 +1239,7 @@ let currentFilter = "all";
 
 function filterLogs(filterType) {
   currentFilter = filterType;
-  document.querySelectorAll(".btn-filter").forEach(btn => {
+  document.querySelectorAll(".btn-filter").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.filter === filterType);
   });
   fetchServiceLogs();
@@ -965,11 +1267,12 @@ async function fetchServiceLogs() {
       return;
     }
 
-    tbody.innerHTML = data.logs.map(log => {
-      const b = log.latency_breakdown || {};
-      const breakdownStr = `STT: ${b.stt_ms || 0}ms | LLM: ${b.llm_ms || 0}ms | TTS: ${b.tts_ms || 0}ms`;
+    tbody.innerHTML = data.logs
+      .map((log) => {
+        const b = log.latency_breakdown || {};
+        const breakdownStr = `STT: ${b.stt_ms || 0}ms | LLM: ${b.llm_ms || 0}ms | TTS: ${b.tts_ms || 0}ms`;
 
-      return `
+        return `
         <tr>
           <td><span style="font-family: monospace; font-size: 0.78rem; color: var(--text-muted);">${log.timestamp}</span></td>
           <td><span class="status-tag" style="background: rgba(255,255,255,0.06);">${log.type}</span></td>
@@ -980,7 +1283,8 @@ async function fetchServiceLogs() {
           <td><span class="status-tag success">${log.status}</span></td>
         </tr>
       `;
-    }).join("");
+      })
+      .join("");
   } catch (err) {
     console.error("Error fetching logs:", err);
   }
@@ -1010,11 +1314,10 @@ const authState = {
   isAuthenticating: false,
   error: null,
   tokenClient: null,
-  googleClientId: "1072307292104-qus3oc2qtdtpg170emovenopnkei6ccb.apps.googleusercontent.com"
+  googleClientId: "1072307292104-qus3oc2qtdtpg170emovenopnkei6ccb.apps.googleusercontent.com",
 };
 
 async function initAuth() {
-  // 1. Check local storage for existing session
   try {
     const saved = localStorage.getItem("voice_ai_user");
     if (saved) {
@@ -1027,7 +1330,6 @@ async function initAuth() {
     console.warn("Failed reading saved user session:", e);
   }
 
-  // 2. Check URL redirect params from OAuth callback
   try {
     const params = new URLSearchParams(window.location.search);
     const authData = params.get("auth_data");
@@ -1051,10 +1353,7 @@ async function initAuth() {
     authState.error = "Could not process login redirect.";
   }
 
-  // 3. Render state immediately
   renderAuthState();
-
-  // 4. Fetch Google Client ID from backend .env
   await fetchAuthConfig();
 }
 
@@ -1084,9 +1383,10 @@ function initGoogleIdentity() {
           if (tokenResponse.error) {
             console.warn("Google popup error:", tokenResponse.error);
             authState.isAuthenticating = false;
-            authState.error = tokenResponse.error === "access_denied"
-              ? "Google Sign-In was cancelled."
-              : "Google Sign-In failed: " + tokenResponse.error;
+            authState.error =
+              tokenResponse.error === "access_denied"
+                ? "Google Sign-In was cancelled."
+                : "Google Sign-In failed: " + tokenResponse.error;
             renderAuthState();
             return;
           }
@@ -1094,7 +1394,7 @@ function initGoogleIdentity() {
           if (tokenResponse.access_token) {
             try {
               const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-                headers: { Authorization: `Bearer ${tokenResponse.access_token}` }
+                headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
               });
               const data = await res.json();
               const profile = {
@@ -1102,7 +1402,7 @@ function initGoogleIdentity() {
                 email: data.email,
                 picture: data.picture,
                 id: data.sub,
-                provider: "google"
+                provider: "google",
               };
               authState.user = profile;
               localStorage.setItem("voice_ai_user", JSON.stringify(profile));
@@ -1127,13 +1427,12 @@ function initGoogleIdentity() {
             authState.error = `Google Sign-in: ${error?.message || error?.type || "Connection failed"}`;
           }
           renderAuthState();
-        }
+        },
       });
     } catch (e) {
       console.warn("Google Identity Services client error:", e);
     }
   } else {
-    // Retry shortly if the external script is still loading asynchronously
     setTimeout(initGoogleIdentity, 300);
   }
 }
@@ -1158,7 +1457,6 @@ function triggerGoogleSignIn() {
     }
   }
 
-  // Fallback to server route if token client unavailable
   window.location.href = "/api/auth/google/login";
 }
 
@@ -1167,7 +1465,7 @@ function signInAsGuest() {
     name: "Guest User",
     email: "guest@rime.internal",
     picture: null,
-    provider: "guest"
+    provider: "guest",
   };
   authState.user = guestUser;
   authState.error = null;
@@ -1198,7 +1496,6 @@ function renderAuthState() {
   const googleBtnText = document.getElementById("google-btn-text");
   const googleBtn = document.getElementById("btn-google-signin");
 
-  // Authentication error banner
   if (errorBanner && errorText) {
     if (authState.error) {
       errorText.textContent = authState.error;
@@ -1208,13 +1505,11 @@ function renderAuthState() {
     }
   }
 
-  // Spinner / Connecting state on button
   if (googleBtn && googleBtnText) {
     googleBtn.disabled = authState.isAuthenticating;
     googleBtnText.textContent = authState.isAuthenticating ? "Connecting..." : "Sign in with Google";
   }
 
-  // Logged-in vs Logged-out view
   if (authState.user) {
     if (loggedOutBox) loggedOutBox.style.display = "none";
     if (loggedInBox) loggedInBox.style.display = "flex";
@@ -1247,4 +1542,3 @@ function renderAuthState() {
     if (loggedInBox) loggedInBox.style.display = "none";
   }
 }
-

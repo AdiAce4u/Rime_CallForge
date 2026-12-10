@@ -3,30 +3,21 @@
 *.env
 !.env.example
 
-# Python Cache & Virtual Environments
+# Python Cache, Tests & Virtual Environments
 __pycache__/
 *.py[cod]
 *.class
+.pytest_cache/
 .venv/
 venv/
 env/
 ENV/
 
-# Audio Outputs & Benchmarks
+# Audio Outputs
 *.wav
 *.mp3
 *.webm
 preflight_output.wav
-benchmark_case_*.wav
-
-# Demo & Media Files
-Demo.mp4
-*.mp4
-*.mov
-*.avi
-*.mkv
-demo/
-demo.*
 
 # System & IDE files
 .DS_Store
