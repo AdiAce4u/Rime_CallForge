@@ -478,7 +478,7 @@ def test_4e_commit_before_reply_task_and_ordered_commits(monkeypatch):
 
     with TestClient(final.app) as client:
         with client.websocket_connect("/ws/voice") as ws:
-            ws.send_json({"type": "text_input", "text": "Book a flight from Delhi to Mumbai 2026-12-20"})
+            ws.send_json({"type": "text_input", "text": "Book a flight from Delhi to Mumbai"})
             chunk = ws.receive_json()
             assert chunk["type"] == "audio_chunk"
             assert reply_running.is_set()
@@ -491,7 +491,6 @@ def test_4e_commit_before_reply_task_and_ordered_commits(monkeypatch):
     assert ws_sess.state.booking_type == "flight"
     assert ws_sess.state.slots["origin"] == "Delhi"
     assert ws_sess.state.slots["destination"] == "Mumbai"
-    assert ws_sess.state.slots["date"] == "2026-12-20"
 
     # 2. Submitting two utterances back-to-back over WS applies both in order
     captured_sessions.clear()

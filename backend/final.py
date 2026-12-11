@@ -68,6 +68,7 @@ from backend.config import (
 from backend.conversation_state import ConversationState, Session, SessionManager
 from backend.dates import today_for
 from backend.dialogue_manager import DialogueDecision, DialogueManager, build_response_messages
+from backend.guard import OutputGuard
 from backend.logs import get_log_summary, record_log, service_logs
 from backend.text_utils import (
     build_language_directive,
@@ -208,8 +209,109 @@ async def _commit_turn_state(
             decision=decision,
             system_prompt=load_system_prompt(),
             language_directive=build_language_directive(detected_key),
+            today=turn_today,
         )
         return detected_key, profile, decision, llm_messages
+
+
+async def _call_run_llm_compat(
+    messages: List[Dict[str, str]],
+    language: str,
+    fallback_text: str,
+) -> Dict[str, Any]:
+    params = inspect.signature(run_llm_async).parameters
+    if "language" in params:
+        return await run_llm_async(
+            messages,
+            language=language,
+            fallback_text=fallback_text,
+            groq_client=get_groq_client(),
+        )
+    return await run_llm_async(messages)
+
+
+async def _call_stream_groq_compat(
+    messages: List[Dict[str, str]],
+    clause_queue: asyncio.Queue[Optional[str]],
+    telemetry: Dict[str, Any],
+    fallback_text: str,
+    language: str,
+) -> None:
+    params = inspect.signature(stream_groq_clauses).parameters
+    if "language" in params:
+        await stream_groq_clauses(
+            messages,
+            clause_queue,
+            telemetry,
+            groq_client=get_groq_client(),
+            fallback_text=fallback_text,
+            language=language,
+        )
+    else:
+        await stream_groq_clauses(
+            messages,
+            clause_queue,
+            telemetry,
+            groq_client=get_groq_client(),
+            fallback_text=fallback_text,
+        )
+
+
+async def _generate_rest_reply(
+    session: Session,
+    user_text: str,
+    preferred_voice: Optional[str],
+) -> tuple[str, Dict[str, str], DialogueDecision, str, float, float, Dict[str, Any]]:
+    """Run state commit + mode-aware reply generation (verbatim vs guarded llm_phrase) for REST endpoints."""
+    detected_key, profile, decision, conversation = await _commit_turn_state(session, user_text, preferred_voice)
+    turn_today = today_for(session)
+    mode = decision.mode
+
+    if mode == "verbatim":
+        agent_reply = clean_tts_text(decision.question or "")
+        return (
+            detected_key,
+            profile,
+            decision,
+            agent_reply,
+            0.0,
+            0.0,
+            {
+                "mode": "verbatim",
+                "llm_empty": False,
+                "llm_timeout": False,
+                "guard_rejected": False,
+                "fallback_used": False,
+            },
+        )
+
+    guard = OutputGuard(decision=decision, state=session.state, today=turn_today)
+    llm_res = await _call_run_llm_compat(
+        conversation,
+        language=detected_key,
+        fallback_text=guard.fallback_full,
+    )
+    if llm_res.get("fallback_used"):
+        agent_reply = clean_tts_text(llm_res.get("text", "")) or guard.fallback_full
+    else:
+        agent_reply = guard.filter_full_text(llm_res.get("text", ""))
+    llm_ms = float(llm_res.get("latency_ms", 0.0) or 0.0)
+    llm_ttft_ms = float(llm_res.get("ttft_ms", llm_ms) or 0.0)
+    return (
+        detected_key,
+        profile,
+        decision,
+        agent_reply,
+        llm_ms,
+        llm_ttft_ms,
+        {
+            "mode": mode,
+            "llm_empty": bool(llm_res.get("llm_empty", False)),
+            "llm_timeout": bool(llm_res.get("llm_timeout", False)),
+            "guard_rejected": guard.rejected,
+            "fallback_used": bool(llm_res.get("fallback_used", False) or guard.rejected),
+        },
+    )
 
 
 def _is_filler_only(text: str) -> bool:
@@ -395,8 +497,18 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         rime_lang = profile["lang"]
 
         clause_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
-        telemetry: Dict[str, Any] = {"llm_ttft_ms": None, "llm_ms": None}
+        telemetry: Dict[str, Any] = {
+            "llm_ttft_ms": None,
+            "llm_ms": None,
+            "llm_empty": False,
+            "llm_timeout": False,
+            "fallback_used": False,
+        }
         llm_start = time.perf_counter()
+        turn_today = today_for(ws_session)
+        mode = decision.mode
+        guard = OutputGuard(decision=decision, state=ws_session.state, today=turn_today)
+        producer_task: Optional[asyncio.Task[None]] = None
 
         spoken_clauses: List[str] = []
         total_tts_ms = 0.0
@@ -405,14 +517,31 @@ async def voice_websocket_endpoint(websocket: WebSocket):
 
         async def _tts_consumer() -> None:
             nonlocal total_tts_ms, first_audio_ms, chunk_index, active_agent_text
+            stop_after_this = False
             while True:
                 clause = await clause_queue.get()
                 if clause is None:
                     break
                 if turn_seq != active_turn_seq:
                     continue
-                cleaned_clause = clean_tts_text(clause)
+
+                if mode == "verbatim" or telemetry.get("fallback_used"):
+                    cleaned_clause = clean_tts_text(clause)
+                else:
+                    ok, out_clause = guard.check_clause(clause)
+                    if not ok:
+                        stop_after_this = True
+                        if producer_task is not None and not producer_task.done():
+                            producer_task.cancel()
+                        if not out_clause:
+                            break
+                        cleaned_clause = clean_tts_text(out_clause)
+                    else:
+                        cleaned_clause = clean_tts_text(out_clause or "")
+
                 if not cleaned_clause:
+                    if stop_after_this:
+                        break
                     continue
 
                 tts_res = await run_tts_async(
@@ -465,22 +594,45 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                     }
                 )
                 chunk_index += 1
-                if not sent:
+                if not sent or stop_after_this:
                     break
 
-        producer_task = asyncio.create_task(
-            stream_groq_clauses(
-                llm_messages,
-                clause_queue,
-                telemetry,
-                groq_client=get_groq_client(),
-                fallback_text=decision.question,
+        async def _emit_verbatim() -> None:
+            telemetry["llm_ttft_ms"] = 0.0
+            telemetry["llm_ms"] = 0.0
+            v_text = clean_tts_text(decision.question or "")
+            if v_text:
+                await clause_queue.put(v_text)
+            await clause_queue.put(None)
+
+        if mode == "verbatim":
+            producer_task = asyncio.create_task(_emit_verbatim())
+        else:
+            producer_task = asyncio.create_task(
+                _call_stream_groq_compat(
+                    llm_messages,
+                    clause_queue,
+                    telemetry,
+                    fallback_text=guard.fallback_full,
+                    language=detected_key,
+                )
             )
-        )
         consumer_task = asyncio.create_task(_tts_consumer())
 
         try:
-            await asyncio.gather(producer_task, consumer_task)
+            await asyncio.gather(producer_task, consumer_task, return_exceptions=True)
+            if producer_task.cancelled() and not guard.rejected:
+                raise asyncio.CancelledError()
+            if producer_task.done() and not producer_task.cancelled():
+                exc = producer_task.exception()
+                if exc is not None:
+                    raise exc
+            if consumer_task.cancelled():
+                raise asyncio.CancelledError()
+            if consumer_task.done() and not consumer_task.cancelled():
+                exc = consumer_task.exception()
+                if exc is not None:
+                    raise exc
         except asyncio.CancelledError:
             await cancel_task(producer_task)
             await cancel_task(consumer_task)
@@ -512,7 +664,17 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             user_input=user_text,
             agent_output=full_reply,
             latency=final_latency,
-            details={"speaker": speaker, "model": GROQ_MODEL, "lang": rime_lang, "chunks": chunk_index},
+            details={
+                "speaker": speaker,
+                "model": GROQ_MODEL,
+                "lang": rime_lang,
+                "chunks": chunk_index,
+                "mode": mode,
+                "llm_empty": bool(telemetry.get("llm_empty", False)),
+                "llm_timeout": bool(telemetry.get("llm_timeout", False)),
+                "guard_rejected": guard.rejected,
+                "fallback_used": bool(telemetry.get("fallback_used", False) or guard.rejected),
+            },
         )
 
         await safe_send_json(
@@ -845,12 +1007,11 @@ async def handle_concierge_chat(req: ChatRequest):
         raise HTTPException(status_code=400, detail="Empty text")
 
     session = session_manager.get_session(req.session_id)
-    detected_key, profile, _decision, conversation = await _commit_turn_state(session, user_text, req.voice)
+    detected_key, profile, _decision, agent_reply, llm_ms, llm_ttft_ms, tel_details = await _generate_rest_reply(
+        session, user_text, req.voice
+    )
     speaker = profile["speaker"]
     rime_lang = profile["lang"]
-
-    llm_res = await run_llm_async(conversation)
-    agent_reply = llm_res["text"]
 
     tts_res = await run_tts_async(
         text=agent_reply,
@@ -864,8 +1025,8 @@ async def handle_concierge_chat(req: ChatRequest):
 
     latency_breakdown = {
         "stt_ms": 0.0,
-        "llm_ms": llm_res["latency_ms"],
-        "llm_ttft_ms": llm_res["ttft_ms"],
+        "llm_ms": llm_ms,
+        "llm_ttft_ms": llm_ttft_ms,
         "tts_ms": tts_res["latency_ms"],
         "total_ms": round((time.perf_counter() - turn_start) * 1000, 1),
     }
@@ -876,7 +1037,7 @@ async def handle_concierge_chat(req: ChatRequest):
         user_input=user_text,
         agent_output=agent_reply,
         latency=latency_breakdown,
-        details={"speaker": speaker, "model": GROQ_MODEL, "lang": rime_lang},
+        details={"speaker": speaker, "model": GROQ_MODEL, "lang": rime_lang, **tel_details},
     )
 
     return {
@@ -914,12 +1075,11 @@ async def handle_audio_turn(
         }
 
     session = session_manager.get_session(session_id)
-    detected_key, profile, _decision, conversation = await _commit_turn_state(session, user_transcript, voice)
+    detected_key, profile, _decision, agent_reply, llm_ms, llm_ttft_ms, tel_details = await _generate_rest_reply(
+        session, user_transcript, voice
+    )
     speaker = profile["speaker"]
     rime_lang = profile["lang"]
-
-    llm_res = await run_llm_async(conversation)
-    agent_reply = llm_res["text"]
 
     tts_res = await run_tts_async(
         text=agent_reply,
@@ -933,8 +1093,8 @@ async def handle_audio_turn(
 
     latency_breakdown = {
         "stt_ms": stt_ms,
-        "llm_ms": llm_res["latency_ms"],
-        "llm_ttft_ms": llm_res["ttft_ms"],
+        "llm_ms": llm_ms,
+        "llm_ttft_ms": llm_ttft_ms,
         "tts_ms": tts_res["latency_ms"],
         "total_ms": round((time.perf_counter() - turn_start) * 1000, 1),
     }
@@ -945,7 +1105,7 @@ async def handle_audio_turn(
         user_input=user_transcript,
         agent_output=agent_reply,
         latency=latency_breakdown,
-        details={"speaker": speaker, "model": GROQ_MODEL, "lang": rime_lang},
+        details={"speaker": speaker, "model": GROQ_MODEL, "lang": rime_lang, **tel_details},
     )
 
     return {

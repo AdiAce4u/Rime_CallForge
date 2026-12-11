@@ -471,3 +471,216 @@ def test_2d_localized_ack_join_rotation_and_skip_on_filler():
     d_fill = DialogueManager.decide(st_fill, today=FROZEN_TODAY)
     fb_fill = DialogueManager.build_fallback_response(d_fill, st_fill, today=FROZEN_TODAY)
     assert fb_fill == d_fill.question
+
+
+# ---------------------------------------------------------------------------
+# 2E. Output Guard (clause-by-clause on llm_phrase only)
+# ---------------------------------------------------------------------------
+
+def test_2e_output_guard_rejections_and_clean_passthrough():
+    from backend.guard import OutputGuard
+
+    st = ConversationState(session_id="2e_en")
+    st.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    dec = DialogueManager.decide(st, today=FROZEN_TODAY)
+    fallback = DialogueManager.build_fallback_response(dec, st, today=FROZEN_TODAY)
+
+    # Clean English reply passes unchanged
+    g_clean = OutputGuard(dec, st, today=FROZEN_TODAY)
+    ok, text = g_clean.check_clause("Got it, Goa. When are you checking in?")
+    assert ok is True
+    assert text == "Got it, Goa. When are you checking in?"
+    assert g_clean.rejected is False
+
+    # Booking claim when action != complete_booking -> rejected -> full fallback
+    for claim in (
+        "Your flight is booked for Friday.",
+        "Booking is confirmed with PNR AB123.",
+        "Your room has been reserved.",
+    ):
+        g = OutputGuard(dec, st, today=FROZEN_TODAY)
+        ok, rep = g.check_clause(claim)
+        assert ok is False
+        assert g.rejected is True
+        assert g.reason == "booking_claim"
+        assert rep == fallback
+
+    # Currency or 5+ digit numbers -> rejected
+    for num_text in (
+        "Rooms start at $250 per night. When do you check in?",
+        "Prices are around ₹4,500. What is your check-in date?",
+        "Reference 12345 for Goa. Check-in date?",
+    ):
+        g = OutputGuard(dec, st, today=FROZEN_TODAY)
+        ok, rep = g.check_clause(num_text)
+        assert ok is False
+        assert g.rejected is True
+        assert g.reason in ("currency_or_number", "booking_claim")
+        assert rep == fallback
+
+    # Word count > 45 -> rejected
+    long_reply = " ".join(["word"] * 47) + ". When is your check-in date?"
+    g_long = OutputGuard(dec, st, today=FROZEN_TODAY)
+    ok, rep = g_long.check_clause(long_reply)
+    assert ok is False
+    assert g_long.reason == "too_long"
+    assert rep == fallback
+
+    # Wrong language / script: Hindi session with English-contaminated reply
+    st_hi = ConversationState(session_id="2e_hi")
+    st_hi.process_user_utterance("मुझे गोवा में होटल चाहिए", today=FROZEN_TODAY)
+    dec_hi = DialogueManager.decide(st_hi, today=FROZEN_TODAY)
+    fb_hi = DialogueManager.build_fallback_response(dec_hi, st_hi, today=FROZEN_TODAY)
+    for bad_hi in (
+        "Got it, Goa. When do you want to check in?",
+        "ठीक है, आपका होटल Goa में book कर देंगे।",
+    ):
+        g_hi = OutputGuard(dec_hi, st_hi, today=FROZEN_TODAY)
+        ok, rep = g_hi.check_clause(bad_hi)
+        assert ok is False
+        assert g_hi.reason == "wrong_language"
+        assert rep == fb_hi
+
+    # Clean Hindi reply with Devanagari passes
+    g_hi_ok = OutputGuard(dec_hi, st_hi, today=FROZEN_TODAY)
+    ok_hi, txt_hi = g_hi_ok.check_clause("ठीक है, गोवा। आपकी चेक-इन की तारीख क्या है?")
+    assert ok_hi is True
+    assert txt_hi == "ठीक है, गोवा। आपकी चेक-इन की तारीख क्या है?"
+
+
+def test_2e_partial_clause_already_sent_behavior():
+    from backend.guard import OutputGuard
+
+    st = ConversationState(session_id="2e_partial")
+    st.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    dec = DialogueManager.decide(st, today=FROZEN_TODAY)
+
+    # Clause 1 clean (statement without question) -> sent to TTS; Clause 2 trips -> emit ONLY question
+    g1 = OutputGuard(dec, st, today=FROZEN_TODAY)
+    ok1, c1 = g1.check_clause("Got it, Goa.")
+    assert ok1 is True and c1 == "Got it, Goa."
+    ok2, rep2 = g1.check_clause("Your booking is confirmed!")
+    assert ok2 is False
+    assert g1.rejected is True
+    assert rep2 == dec.question
+
+    # Clause 1 already asked the question -> Clause 2 trips -> stop without re-asking question
+    g2 = OutputGuard(dec, st, today=FROZEN_TODAY)
+    ok_a, _ = g2.check_clause("Got it, Goa, what is your check-in date?")
+    assert ok_a is True
+    ok_b, rep_b = g2.check_clause("It costs ₹5000 per night.")
+    assert ok_b is False
+    assert rep_b is None
+
+
+# ---------------------------------------------------------------------------
+# 2F. Wiring + Telemetry + Outcomes M-S
+# ---------------------------------------------------------------------------
+
+def test_2f_verbatim_skips_llm_and_telemetry_logged(monkeypatch):
+    from fastapi.testclient import TestClient
+    import backend.final as final
+
+    final.service_logs.clear()
+    final.session_manager.clear_all()
+    monkeypatch.setattr(final, "DEEPGRAM_API_KEY", "")
+
+    llm_calls = []
+
+    class SpyGroqClient:
+        def __init__(self, batches):
+            self._batches = list(batches)
+            self.calls = 0
+
+        def stream(self, method, url, json=None, timeout=None):
+            self.calls += 1
+            llm_calls.append(json)
+            batch = self._batches.pop(0)
+            class _R:
+                status_code = 200
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return False
+                async def aread(self): return b""
+                async def aiter_lines(self):
+                    for line in batch:
+                        yield line
+            return _R()
+
+    async def fake_tts(text, speaker="astra", model_id="coda", lang="eng", speed=1.0):
+        return {"audio_base64": "UklGRg==", "latency_ms": 5.0}
+
+    spy_groq = SpyGroqClient([
+        [_sse_chunk("Got it, Goa! "), _sse_chunk("When would you like to check in?"), "data: [DONE]"],
+    ])
+    monkeypatch.setattr(final, "get_groq_client", lambda: spy_groq)
+    monkeypatch.setattr(final, "run_tts_async", fake_tts)
+
+    # 1. REST /api/concierge/chat: M (ask_slot -> llm_phrase) then N (confirm_booking -> verbatim)
+    with TestClient(final.app) as client:
+        r_m = client.post("/api/concierge/chat", json={"text": "I need a hotel in Goa", "session_id": "2f_rest"})
+        assert r_m.status_code == 200
+        assert spy_groq.calls == 1
+        assert final.service_logs[0]["details"]["mode"] == "llm_phrase"
+        assert final.service_logs[0]["details"]["guard_rejected"] is False
+        assert final.service_logs[0]["details"]["fallback_used"] is False
+
+        r_n = client.post(
+            "/api/concierge/chat",
+            json={"text": "from 12th to 15th December", "session_id": "2f_rest"},
+        )
+        assert r_n.status_code == 200
+        # Outcome N: verbatim summary did NOT call the LLM!
+        assert spy_groq.calls == 1
+        body_n = r_n.json()
+        assert "Goa" in body_n["agent_reply"]
+        assert "3 nights" in body_n["agent_reply"]
+        assert final.service_logs[0]["details"]["mode"] == "verbatim"
+
+        # Audio turn endpoint also respects verbatim (skips LLM)
+        async def fake_stt(audio_bytes, content_type="audio/webm"):
+            return {"transcript": "Hotel in Goa from 12th to 15th December", "language": "en", "confidence": 0.99, "latency_ms": 10.0}
+        monkeypatch.setattr(final, "run_stt_async", fake_stt)
+        r_aud = client.post(
+            "/api/concierge/audio-turn",
+            data={"voice": "astra", "session_id": "2f_aud"},
+            files={"audio": ("test.webm", b"RIFF1234", "audio/webm")},
+        )
+        assert r_aud.status_code == 200
+        assert spy_groq.calls == 1
+        assert final.service_logs[0]["details"]["mode"] == "verbatim"
+
+    # 2. WS /ws/voice: verbatim skips LLM; guard rejection triggers fallback + telemetry
+    final.service_logs.clear()
+    final.session_manager.clear_all()
+    spy_ws = SpyGroqClient([
+        [_sse_chunk("Your flight is booked!"), "data: [DONE]"],
+    ])
+    monkeypatch.setattr(final, "get_groq_client", lambda: spy_ws)
+
+    with TestClient(final.app) as client:
+        with client.websocket_connect("/ws/voice") as ws:
+            # Verbatim confirm turn on WS -> LLM not called
+            ws.send_json({"type": "text_input", "text": "Hotel in Goa from 12th to 15th December"})
+            ev_chunk = ws.receive_json()
+            assert ev_chunk["type"] == "audio_chunk"
+            assert "Shall I confirm?" in ev_chunk["text"]
+            assert ws.receive_json()["type"] == "turn_complete"
+            assert spy_ws.calls == 0
+            assert final.service_logs[0]["details"]["mode"] == "verbatim"
+
+            # Guard-rejected llm_phrase turn -> fallback spoken & telemetry flagged
+            ws.send_json({"type": "text_input", "text": "Actually book a flight to Mumbai"})
+            ev_fb = ws.receive_json()
+            assert ev_fb["type"] == "audio_chunk"
+            assert "booked" not in ev_fb["text"].lower()
+            assert ws.receive_json()["type"] == "turn_complete"
+            assert spy_ws.calls == 1
+            det = final.service_logs[0]["details"]
+            assert det["mode"] == "llm_phrase"
+            assert det["guard_rejected"] is True
+            assert det["fallback_used"] is True
+
+
+def test_outcomes_m_through_s_via_replay_llm():
+    from tests.replay_llm import run_all_scenarios
+    assert run_all_scenarios(verbose=False) is True
