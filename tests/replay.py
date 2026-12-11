@@ -8,9 +8,10 @@ DialogueManager decision after each turn.
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -61,6 +62,40 @@ REPLAY_SCENARIOS: Dict[str, Dict[str, Any]] = {
             "flight from Delhi to Mumbai tomorrow for 2 people",
         ],
     },
+    "F1_hotel_correction_checkout": {
+        "description": "hotel correction: make it the 16th recomputes nights=4",
+        "utterances": [
+            "I need a hotel in Goa",
+            "from 12th to 15th December",
+            "make it the 16th",
+        ],
+    },
+    "F2_flight_correction_dest": {
+        "description": "flight correction: change destination to Pune",
+        "utterances": [
+            "flight from Delhi to Mumbai tomorrow for 2 people",
+            "change destination to Pune",
+        ],
+    },
+    "G1_new_year_rollover": {
+        "description": "hotel: 28 to 2 January -> 2026-12-28 to 2027-01-02, nights=5",
+        "utterances": [
+            "hotel in Goa from 28 to 2 January",
+        ],
+    },
+    "G2_week_duration": {
+        "description": "hotel: for a week from December 20 -> nights=7, check_out=2026-12-27",
+        "utterances": [
+            "hotel in Goa for a week from December 20",
+        ],
+    },
+    "G3_checkout_before_checkin": {
+        "description": "hotel: check out on the 10th after Dec 12 -> validation error + spoken re-ask",
+        "utterances": [
+            "hotel in Goa from December 12",
+            "check out on the 10th",
+        ],
+    },
 }
 
 
@@ -68,15 +103,16 @@ def replay_utterances(
     utterances: Sequence[str],
     session_id: str = "replay_session",
     verbose: bool = True,
+    today: Optional[date] = date(2026, 12, 11),
 ) -> List[Dict[str, Any]]:
     """Run utterances through IntentSlotExtractor -> ConversationState -> DialogueManager."""
     state = ConversationState(session_id=session_id)
     results: List[Dict[str, Any]] = []
 
     for idx, text in enumerate(utterances, start=1):
-        extraction: ExtractionResult = IntentSlotExtractor.extract(text, state=state)
-        update_result: StateUpdateResult = state.apply_extraction(extraction)
-        decision: DialogueDecision = DialogueManager.decide(state)
+        extraction: ExtractionResult = IntentSlotExtractor.extract(text, state=state, today=today)
+        update_result: StateUpdateResult = state.apply_extraction(extraction, today=today)
+        decision: DialogueDecision = DialogueManager.decide(state, today=today)
 
         record = {
             "turn": idx,

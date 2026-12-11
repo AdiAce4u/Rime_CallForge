@@ -364,13 +364,14 @@ async def voice_websocket_endpoint(websocket: WebSocket):
 
             system_prompt = load_system_prompt()
             lang_directive = build_language_directive(detected_key)
+            turn_today = today_for(ws_session)
             ws_session.state.process_user_utterance(
                 user_text,
                 language=detected_key,
-                today=today_for(ws_session),
+                today=turn_today,
             )
             _log_turn_diagnostics(user_text, ws_session.state)
-            decision = DialogueManager.decide(ws_session.state)
+            decision = DialogueManager.decide(ws_session.state, today=turn_today)
             llm_messages = build_response_messages(
                 session=ws_session,
                 user_text=user_text,
@@ -826,13 +827,14 @@ async def handle_concierge_chat(req: ChatRequest):
         speaker = profile["speaker"]
         rime_lang = profile["lang"]
 
+        turn_today = today_for(session)
         session.state.process_user_utterance(
             user_text,
             language=detected_key,
-            today=today_for(session),
+            today=turn_today,
         )
         _log_turn_diagnostics(user_text, session.state)
-        decision = DialogueManager.decide(session.state)
+        decision = DialogueManager.decide(session.state, today=turn_today)
         conversation = build_response_messages(
             session=session,
             user_text=user_text,
@@ -917,13 +919,14 @@ async def handle_audio_turn(
         speaker = profile["speaker"]
         rime_lang = profile["lang"]
 
+        turn_today = today_for(session)
         session.state.process_user_utterance(
             user_transcript,
             language=detected_key,
-            today=today_for(session),
+            today=turn_today,
         )
         _log_turn_diagnostics(user_transcript, session.state)
-        decision = DialogueManager.decide(session.state)
+        decision = DialogueManager.decide(session.state, today=turn_today)
         conversation = build_response_messages(
             session=session,
             user_text=user_transcript,

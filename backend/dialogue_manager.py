@@ -15,11 +15,14 @@ Zero additional LLM calls are made by this module.
 
 from __future__ import annotations
 
+from datetime import date
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from backend.conversation_state import ConversationState
+from backend.dates import spoken_date, today_for
 from backend.extraction import BOOKING_SLOT_SCHEMAS, BookingType
 
 if TYPE_CHECKING:
@@ -120,6 +123,24 @@ _GENERAL_PROMPTS: Dict[str, Dict[str, str]] = {
     },
 }
 
+_VALIDATION_PROMPTS: Dict[str, Dict[str, str]] = {
+    "checkout_before_checkin": {
+        "eng": "Check-out has to be after check-in. Which date should it be?",
+        "hin": "चेक-आउट की तारीख चेक-इन के बाद होनी चाहिए। आप किस तारीख को चेक-आउट करेंगे?",
+        "spa": "La fecha de salida debe ser posterior a la entrada. ¿Qué fecha prefiere?",
+    },
+    "return_before_departure": {
+        "eng": "Return date cannot be before departure. Which return date would you like?",
+        "hin": "वापसी की तारीख जाने की तारीख से पहले नहीं हो सकती। आप किस तारीख को लौटेंगे?",
+        "spa": "La fecha de regreso no puede ser anterior a la ida. ¿Qué fecha prefiere?",
+    },
+    "date_in_past": {
+        "eng": "That date has already passed. Which upcoming date would you like?",
+        "hin": "यह तारीख बीत चुकी है। आप आने वाली कौन-सी तारीख चाहेंगे?",
+        "spa": "Esa fecha ya pasó. ¿Qué fecha futura prefiere?",
+    },
+}
+
 
 class DialogueDecision(BaseModel):
     """Structured deterministic output produced by DialogueManager."""
@@ -156,11 +177,12 @@ class DialogueManager:
     """
 
     @classmethod
-    def decide(cls, state: ConversationState) -> DialogueDecision:
+    def decide(cls, state: ConversationState, today: Optional[date] = None) -> DialogueDecision:
         """Compute the exact next dialogue action solely from ConversationState."""
         lang = state.language if state.language in ("eng", "hin", "spa") else "eng"
         collected = state.get_collected_slots()
         booking_type = state.booking_type
+        eff_today = today if today is not None else today_for(state)
 
         # 1. Cancellation intent
         if state.active_intent == "canceling":
@@ -193,6 +215,24 @@ class DialogueManager:
                 skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
                 directive=f"Ask only one short question to resolve the conflict on '{conflict.slot}': {question}",
             )
+
+        # 2.5 Actionable date/range validation errors trigger a localized re-ask
+        for err in reversed(state.validation_errors):
+            if err.code in _VALIDATION_PROMPTS:
+                question = _VALIDATION_PROMPTS[err.code][lang]
+                return DialogueDecision(
+                    action="ask_slot",
+                    language=lang,
+                    booking_type=booking_type,  # type: ignore[arg-type]
+                    target_slot=err.slot,
+                    question=question,
+                    is_complete=False,
+                    ready_to_book=False,
+                    missing_mandatory_slots=state.get_missing_slots(),
+                    collected_slots=collected,
+                    skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
+                    directive=f"Explain briefly and ask ONLY one question: {question}",
+                )
 
         # 3. User asked to modify a specific slot or location without providing the new value yet
         pending_mod = getattr(state, "pending_modification_slot", None)
@@ -253,7 +293,7 @@ class DialogueManager:
 
         # 5. All mandatory slots collected and no conflicts -> booking information is complete!
         if state.active_intent == "confirming":
-            question = cls._format_complete_message(booking_type, collected, lang)
+            question = cls._format_complete_message(booking_type, collected, lang, today=eff_today)
             return DialogueDecision(
                 action="complete_booking",
                 language=lang,
@@ -271,7 +311,7 @@ class DialogueManager:
                 ),
             )
 
-        question = cls._format_confirmation_question(booking_type, collected, lang)
+        question = cls._format_confirmation_question(booking_type, collected, lang, today=eff_today)
         return DialogueDecision(
             action="confirm_booking",
             language=lang,
@@ -343,22 +383,134 @@ class DialogueManager:
         return f"Should I keep {label} as {existing_val} or change it to {incoming_val}?"
 
     @staticmethod
-    def _format_confirmation_question(booking_type: str, collected: Dict[str, Any], lang: str) -> str:
-        summary = ", ".join(f"{k.replace('_', ' ')}: {v}" for k, v in collected.items())
-        if lang == "hin":
-            return f"क्या मैं {booking_type} के लिए आपकी यह जानकारी पक्की कर दूँ: {summary}?"
-        if lang == "spa":
-            return f"¿Confirmo su reserva con estos datos: {summary}?"
-        return f"Shall I proceed with your {booking_type} request for {summary}?"
+    def _format_booking_summary(
+        booking_type: str,
+        collected: Dict[str, Any],
+        lang: str,
+        today: Optional[date] = None,
+    ) -> str:
+        """Format collected slots into a natural, spoken summary without raw keys, colons, or ISO dates."""
+        def _fmt_date(val: Any) -> str:
+            if isinstance(val, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", val.strip()):
+                return spoken_date(val.strip(), lang, today=today)
+            return str(val or "")
 
-    @staticmethod
-    def _format_complete_message(booking_type: str, collected: Dict[str, Any], lang: str) -> str:
-        summary = ", ".join(f"{k.replace('_', ' ')}: {v}" for k, v in collected.items())
+        if booking_type == "hotel":
+            city = collected.get("city", "")
+            ci_sp = _fmt_date(collected.get("check_in"))
+            co_sp = _fmt_date(collected.get("check_out")) if collected.get("check_out") else ""
+            nights = collected.get("nights")
+            guests = collected.get("guests")
+            room_type = collected.get("room_type")
+
+            if lang == "hin":
+                nights_part = f", {nights} {'रात' if nights == 1 else 'रातें'}" if nights else ""
+                date_part = f", {ci_sp} से {co_sp}" if (ci_sp and co_sp) else (f", {ci_sp} से" if ci_sp else "")
+                opt_parts = []
+                if guests:
+                    opt_parts.append(f", {guests} मेहमान")
+                if room_type:
+                    opt_parts.append(f", {room_type} कमरा")
+                return f"{city} में होटल{date_part}{nights_part}{''.join(opt_parts)}"
+            if lang == "spa":
+                nights_part = f", {nights} {'noche' if nights == 1 else 'noches'}" if nights else ""
+                ci_prep = "de" if ci_sp.startswith(("hoy", "mañana")) else "del"
+                date_part = f", {ci_prep} {ci_sp} al {co_sp}" if (ci_sp and co_sp) else (f", desde el {ci_sp}" if ci_sp else "")
+                opt_parts = []
+                if guests:
+                    opt_parts.append(f", para {guests} {'huésped' if guests == 1 else 'huéspedes'}")
+                if room_type:
+                    opt_parts.append(f", habitación {room_type}")
+                return f"Hotel en {city}{date_part}{nights_part}{''.join(opt_parts)}"
+            nights_part = f", {nights} {'night' if nights == 1 else 'nights'}" if nights else ""
+            date_part = f", {ci_sp} to {co_sp}" if (ci_sp and co_sp) else (f", from {ci_sp}" if ci_sp else "")
+            opt_parts = []
+            if guests:
+                opt_parts.append(f", for {guests} {'guest' if guests == 1 else 'guests'}")
+            if room_type:
+                opt_parts.append(f", {room_type} room")
+            return f"Hotel in {city}{date_part}{nights_part}{''.join(opt_parts)}"
+
+        if booking_type in ("flight", "train"):
+            origin = collected.get("origin", "")
+            dest = collected.get("destination", "")
+            dep_sp = _fmt_date(collected.get("date"))
+            ret_sp = _fmt_date(collected.get("return_date")) if collected.get("return_date") else ""
+            pax = collected.get("passengers")
+            cls_name = collected.get("cabin_class") or collected.get("travel_class")
+
+            if lang == "hin":
+                noun = "फ़्लाइट" if booking_type == "flight" else "ट्रेन"
+                ret_part = f", वापसी {ret_sp}" if ret_sp else ""
+                pax_part = f", {pax} यात्री" if pax else ""
+                cls_part = f", {cls_name}" if cls_name else ""
+                return f"{origin} से {dest} के लिए {dep_sp} की {noun}{ret_part}{pax_part}{cls_part}"
+            if lang == "spa":
+                noun = "Vuelo" if booking_type == "flight" else "Tren"
+                ret_part = f", regreso el {ret_sp}" if ret_sp else ""
+                pax_part = f", para {pax} {'pasajero' if pax == 1 else 'pasajeros'}" if pax else ""
+                cls_part = f", clase {cls_name}" if cls_name else ""
+                return f"{noun} de {origin} a {dest} el {dep_sp}{ret_part}{pax_part}{cls_part}"
+            noun = "Flight" if booking_type == "flight" else "Train"
+            date_phrase = f" {dep_sp}" if dep_sp.startswith(("today", "tomorrow")) else f" on {dep_sp}"
+            ret_part = f", returning {ret_sp}" if ret_sp else ""
+            pax_part = f", for {pax} {'person' if pax == 1 else 'people'}" if pax else ""
+            cls_part = f", {cls_name}" if cls_name else ""
+            return f"{noun} from {origin} to {dest}{date_phrase}{ret_part}{pax_part}{cls_part}"
+
+        # cab
+        pickup = collected.get("pickup", "")
+        dropoff = collected.get("dropoff", "")
+        time_sp = _fmt_date(collected.get("pickup_time"))
+        veh = collected.get("vehicle_type")
+        pax = collected.get("passengers")
         if lang == "hin":
-            return f"आपकी {booking_type} जानकारी दर्ज हो गई है: {summary}। लाइव बुकिंग अभी उपलब्ध नहीं है।"
+            veh_part = f", {veh}" if veh else ""
+            pax_part = f", {pax} यात्री" if pax else ""
+            return f"{pickup} से {dropoff} के लिए {time_sp} की कैब{veh_part}{pax_part}"
         if lang == "spa":
-            return f"Sus datos de {booking_type} están listos: {summary}. La reserva en vivo no está disponible aún."
-        return f"Your {booking_type} details are ready: {summary}. Live booking is not connected yet, so no reservation has been placed."
+            veh_part = f", {veh}" if veh else ""
+            pax_part = f", para {pax} {'pasajero' if pax == 1 else 'pasajeros'}" if pax else ""
+            time_phrase = time_sp if time_sp in ("ahora", "hoy", "mañana") or time_sp.startswith(("hoy", "mañana")) else f"a las {time_sp}"
+            return f"Taxi de {pickup} a {dropoff} {time_phrase}{veh_part}{pax_part}"
+        veh_part = f", {veh}" if veh else ""
+        pax_part = f", for {pax} {'person' if pax == 1 else 'people'}" if pax else ""
+        time_phrase = (
+            f" {time_sp}"
+            if time_sp in ("now", "immediately") or time_sp.startswith(("today", "tomorrow"))
+            else f" at {time_sp}"
+        )
+        return f"Cab from {pickup} to {dropoff}{time_phrase}{veh_part}{pax_part}"
+
+    @classmethod
+    def _format_confirmation_question(
+        cls,
+        booking_type: str,
+        collected: Dict[str, Any],
+        lang: str,
+        today: Optional[date] = None,
+    ) -> str:
+        summary = cls._format_booking_summary(booking_type, collected, lang, today=today)
+        if lang == "hin":
+            return f"{summary}। क्या मैं कन्फर्म कर दूँ?"
+        if lang == "spa":
+            return f"{summary}. ¿Confirmo?"
+        return f"{summary}. Shall I confirm?"
+
+    @classmethod
+    def _format_complete_message(
+        cls,
+        booking_type: str,
+        collected: Dict[str, Any],
+        lang: str,
+        today: Optional[date] = None,
+    ) -> str:
+        summary = cls._format_booking_summary(booking_type, collected, lang, today=today)
+        if lang == "hin":
+            return f"{summary} की जानकारी दर्ज हो गई है। लाइव बुकिंग अभी उपलब्ध नहीं है।"
+        if lang == "spa":
+            return f"{summary}. La reserva en vivo no está disponible aún."
+        return f"{summary}. Live booking is not connected yet, so no reservation has been placed."
 
 
 def build_response_messages(

@@ -1,0 +1,257 @@
+from datetime import date
+from pathlib import Path
+import sys
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from backend.conversation_state import ConversationState  # noqa: E402
+from backend.dialogue_manager import DialogueManager  # noqa: E402
+from backend.extraction import IntentSlotExtractor, _clean_place, _verify_place  # noqa: E402
+
+FROZEN_TODAY = date(2026, 12, 11)  # Friday
+
+
+def test_outcome_a_hotel_en_date_range_two_turns():
+    st = ConversationState(session_id="p1_a")
+    st.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    assert st.language == "eng"
+    assert st.booking_type == "hotel"
+    assert st.slots["city"] == "Goa"
+
+    st.process_user_utterance("from 12th to 15th December", today=FROZEN_TODAY)
+    assert st.slots["city"] == "Goa"
+    assert st.slots["check_in"] == "2026-12-12"
+    assert st.slots["check_out"] == "2026-12-15"
+    assert st.slots["nights"] == 3
+    assert st.get_missing_slots() == []
+
+    decision = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert decision.action == "confirm_booking"
+    assert decision.target_slot is None
+    assert "nights" in decision.question.lower()
+    assert "Goa" in decision.question
+    assert ":" not in decision.question
+    assert "2026-" not in decision.question
+
+
+def test_outcome_b_hotel_en_single_turn_derives_checkout():
+    st = ConversationState(session_id="p1_b")
+    st.process_user_utterance("book a room in Goa for 3 nights from December 20th", today=FROZEN_TODAY)
+    assert st.booking_type == "hotel"
+    assert st.slots["city"] == "Goa"
+    assert st.slots["check_in"] == "2026-12-20"
+    assert st.slots["nights"] == 3
+    assert st.slots["check_out"] == "2026-12-23"
+    assert "check_out" in st.get_inferred_slots()
+    assert DialogueManager.decide(st, today=FROZEN_TODAY).action == "confirm_booking"
+
+
+def test_outcome_c_hotel_hindi_date_range():
+    st = ConversationState(session_id="p1_c")
+    st.process_user_utterance("मुझे गोवा में होटल चाहिए", today=FROZEN_TODAY)
+    assert st.language == "hin"
+    assert st.slots["city"] == "गोवा"
+
+    st.process_user_utterance("20 दिसंबर से 23 दिसंबर तक", today=FROZEN_TODAY)
+    assert st.language == "hin"
+    assert st.slots["check_in"] == "2026-12-20"
+    assert st.slots["check_out"] == "2026-12-23"
+    assert st.slots["nights"] == 3
+
+    decision = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert decision.action == "confirm_booking"
+    assert "गोवा" in decision.question
+    assert "20 दिसंबर" in decision.question
+    assert ":" not in decision.question
+    assert "2026-" not in decision.question
+
+
+def test_outcome_d_hotel_spanish_date_range():
+    st = ConversationState(session_id="p1_d")
+    st.process_user_utterance("Quiero un hotel en Madrid del 12 al 15 de diciembre", today=FROZEN_TODAY)
+    assert st.language == "spa"
+    assert st.booking_type == "hotel"
+    assert st.slots["city"] == "Madrid"
+    assert st.slots["check_in"] == "2026-12-12"
+    assert st.slots["check_out"] == "2026-12-15"
+    assert st.slots["nights"] == 3
+
+    decision = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert decision.action == "confirm_booking"
+    assert "Madrid" in decision.question
+    assert ":" not in decision.question
+
+
+def test_outcome_e_flight_natural_summary():
+    st = ConversationState(session_id="p1_e")
+    st.process_user_utterance("flight from Delhi to Mumbai tomorrow for 2 people", today=FROZEN_TODAY)
+    assert st.booking_type == "flight"
+    assert st.slots["origin"] == "Delhi"
+    assert st.slots["destination"] == "Mumbai"
+    assert st.slots["date"] == "2026-12-12"
+    assert st.slots["passengers"] == 2
+
+    decision = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert decision.action == "confirm_booking"
+    assert "tomorrow, 12 December" in decision.question
+    assert "Delhi" in decision.question
+    assert "Mumbai" in decision.question
+    assert ":" not in decision.question
+    assert "2026-" not in decision.question
+
+
+def test_outcome_f_corrections_recompute_derived_and_preserve_others():
+    # Hotel correction after A
+    st_h = ConversationState(session_id="p1_f_hotel")
+    st_h.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    st_h.process_user_utterance("from 12th to 15th December", today=FROZEN_TODAY)
+    assert st_h.slots["nights"] == 3
+
+    st_h.process_user_utterance("make it the 16th", today=FROZEN_TODAY)
+    assert st_h.slots["check_in"] == "2026-12-12"
+    assert st_h.slots["check_out"] == "2026-12-16"
+    assert st_h.slots["nights"] == 4
+
+    # Flight correction after E
+    st_f = ConversationState(session_id="p1_f_flight")
+    st_f.process_user_utterance("flight from Delhi to Mumbai tomorrow for 2 people", today=FROZEN_TODAY)
+    st_f.process_user_utterance("change destination to Pune", today=FROZEN_TODAY)
+    assert st_f.slots["origin"] == "Delhi"
+    assert st_f.slots["destination"] == "Pune"
+    assert st_f.slots["date"] == "2026-12-12"
+    assert st_f.slots["passengers"] == 2
+
+
+def test_outcome_g_edge_cases_and_validation_reask():
+    # New Year rollover: "28 to 2 January"
+    st_ny = ConversationState(session_id="p1_g_ny")
+    st_ny.process_user_utterance("hotel in Goa from 28 to 2 January", today=FROZEN_TODAY)
+    assert st_ny.slots["check_in"] == "2026-12-28"
+    assert st_ny.slots["check_out"] == "2027-01-02"
+    assert st_ny.slots["nights"] == 5
+
+    # "3 to 5 people" must never create dates
+    st_pax = ConversationState(session_id="p1_g_pax")
+    res_pax = st_pax.extract_and_update("3 to 5 people", today=FROZEN_TODAY)
+    assert "date" not in res_pax.slots
+    assert "check_in" not in res_pax.slots
+    assert "check_out" not in res_pax.slots
+
+    # "hotel in Goa for a week from December 20" -> nights=7, check_out=2026-12-27
+    st_wk = ConversationState(session_id="p1_g_wk")
+    st_wk.process_user_utterance("hotel in Goa for a week from December 20", today=FROZEN_TODAY)
+    assert st_wk.slots["city"] == "Goa"
+    assert st_wk.slots["check_in"] == "2026-12-20"
+    assert st_wk.slots["nights"] == 7
+    assert st_wk.slots["check_out"] == "2026-12-27"
+
+    # "check out on the 10th" after check_in=2026-12-12 -> checkout_before_checkin, state unchanged, spoken re-ask
+    st_err = ConversationState(session_id="p1_g_err")
+    st_err.process_user_utterance("hotel in Goa from December 12", today=FROZEN_TODAY)
+    assert st_err.slots["check_in"] == "2026-12-12"
+    st_err.process_user_utterance("check out on the 10th", today=FROZEN_TODAY)
+    assert "check_out" not in st_err.slots
+    assert st_err.slots["check_in"] == "2026-12-12"
+    assert any(e.code == "checkout_before_checkin" for e in st_err.validation_errors)
+    decision = DialogueManager.decide(st_err, today=FROZEN_TODAY)
+    assert decision.action == "ask_slot"
+    assert "after check-in" in decision.question.lower()
+
+
+def test_date_range_patterns_pending_and_monthless_rules():
+    # Various EN / ES / HI range formats
+    for text in (
+        "hotel in Goa 12-15 Dec",
+        "hotel in Goa December 12 to 15",
+        "hotel in Goa 12 to 15 Dec",
+        "hotel in Goa from the 12th till the 15th of December",
+        "hotel en Goa desde el 12 hasta el 15 de diciembre",
+        "गोवा में होटल 12 से 15 दिसंबर",
+        "hotel in Goa 12 se 15 December",
+    ):
+        st = ConversationState(session_id="rng_var")
+        st.process_user_utterance(text, today=FROZEN_TODAY)
+        assert st.slots["check_in"] == "2026-12-12", f"Failed on {text}"
+        assert st.slots["check_out"] == "2026-12-15", f"Failed on {text}"
+        assert st.slots["nights"] == 3, f"Failed on {text}"
+
+    # Flight maps range -> date + return_date; cab ignores second date
+    fl = ConversationState(session_id="rng_fl")
+    fl.process_user_utterance("flight from Delhi to Mumbai from 12th to 15th December", today=FROZEN_TODAY)
+    assert fl.slots["date"] == "2026-12-12"
+    assert fl.slots["return_date"] == "2026-12-15"
+
+    # Unknown booking type holds pending dates and applies once type is set
+    unk = ConversationState(session_id="rng_unk")
+    unk.process_user_utterance("from 12th to 15th December", today=FROZEN_TODAY)
+    assert unk.pending_date_range == ("2026-12-12", "2026-12-15")
+    unk.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    assert unk.slots["check_in"] == "2026-12-12"
+    assert unk.slots["check_out"] == "2026-12-15"
+    assert unk.slots["nights"] == 3
+    assert unk.pending_date_range is None
+
+    # Monthless range "12 to 15": ignored when type is unknown and no date slot pending, accepted for hotel or pending date
+    st_ignore = ConversationState(session_id="rng_ml_no")
+    res_ignore = st_ignore.extract_and_update("12 to 15", today=FROZEN_TODAY)
+    assert res_ignore.slots == {}
+
+    st_accept_flight_date = ConversationState(session_id="rng_ml_fl")
+    st_accept_flight_date.process_user_utterance("flight from Delhi to Mumbai", today=FROZEN_TODAY)
+    assert st_accept_flight_date.get_missing_slots() == ["date"]
+    st_accept_flight_date.process_user_utterance("12 to 15", today=FROZEN_TODAY)
+    assert st_accept_flight_date.slots["date"] == "2026-12-12"
+    assert st_accept_flight_date.slots["return_date"] == "2026-12-15"
+
+    # "2 to 3 nights" and prices never parse as dates
+    st_nights = ConversationState(session_id="rng_nights_only")
+    st_nights.process_user_utterance("hotel in Goa 2 to 3 nights", today=FROZEN_TODAY)
+    assert "check_in" not in st_nights.slots
+    st_price = ConversationState(session_id="rng_price")
+    st_price.process_user_utterance("hotel in Goa $100 to $200", today=FROZEN_TODAY)
+    assert "check_in" not in st_price.slots
+
+
+def test_duration_phrases_all_languages():
+    cases = [
+        ("hotel in Goa for 3 nights", 3),
+        ("hotel in Goa for a week", 7),
+        ("hotel in Goa a week", 7),
+        ("hotel in Goa for the weekend", 2),
+        ("hotel in Goa for two weeks", 14),
+        ("गोवा में तीन रात के लिए होटल", 3),
+        ("गोवा में तीन दिन के लिए होटल", 3),
+        ("गोवा में एक हफ्ते के लिए होटल", 7),
+        ("Goa mein do raat ke liye hotel", 2),
+        ("Goa mein ek hafte ke liye hotel", 7),
+        ("hotel en Madrid tres noches", 3),
+        ("hotel en Madrid una semana", 7),
+        ("hotel en Madrid un fin de semana", 2),
+        ("hotel en Madrid dos semanas", 14),
+    ]
+    for phrase, expected_nights in cases:
+        st = ConversationState(session_id="dur_test")
+        st.process_user_utterance(phrase, today=FROZEN_TODAY)
+        assert st.slots.get("nights") == expected_nights, f"Failed duration on {phrase}: got {st.slots}"
+        assert "check_in" not in st.slots
+        assert "check_out" not in st.slots
+
+
+def test_place_cleaning_and_protected_cities():
+    assert _clean_place("Madrid del 12 al 15") == "Madrid"
+    assert _clean_place("Goa for 3 nights") == "Goa"
+    assert _verify_place("12th") is None
+    assert _verify_place("December") is None
+    assert _verify_place("weekend") is None
+    assert _verify_place("Rio de Janeiro") == "Rio de Janeiro"
+    assert _verify_place("Santiago de Chile") == "Santiago de Chile"
+    assert _verify_place("Buenos Aires") == "Buenos Aires"
+    assert _verify_place("San Francisco") == "San Francisco"
+    assert _verify_place("New Delhi") == "New Delhi"
+    assert _verify_place("Navi Mumbai") == "Navi Mumbai"
+
+    # End-to-end extraction keeps Rio de Janeiro intact
+    res = IntentSlotExtractor.extract("I need a hotel in Rio de Janeiro from 12th to 15th December", today=FROZEN_TODAY)
+    assert res.slots["city"] == "Rio de Janeiro"

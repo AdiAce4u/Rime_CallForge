@@ -331,6 +331,12 @@ def test_8_multiple_simultaneous_user_sessions(monkeypatch):
 
     tomorrow_a = (today_for(s_a) + timedelta(days=1)).isoformat()
     tomorrow_b = (today_for(s_b) + timedelta(days=1)).isoformat()
+    checkout_b = (today_for(s_b) + timedelta(days=3)).isoformat()
     assert s_a.booking_type == "flight" and s_a.slots == {"origin": "Delhi", "destination": "Pune", "date": tomorrow_a}
-    assert s_b.booking_type == "hotel" and s_b.language == "hin" and s_b.slots == {"city": "जयपुर", "nights": 2, "check_in": tomorrow_b}
+    assert s_b.booking_type == "hotel" and s_b.language == "hin" and s_b.slots == {
+        "city": "जयपुर",
+        "nights": 2,
+        "check_in": tomorrow_b,
+        "check_out": checkout_b,
+    }
     assert s_c.booking_type == "cab" and s_c.language == "spa" and s_c.slots == {"dropoff": "Atocha", "pickup_time": "ahora"}
