@@ -590,7 +590,7 @@ class DialogueManager:
                 derived=derived,
                 question_slot=next_slot,
                 skip_ack=skip_inc,
-                mode=_ACTION_MODE_MAP["ask_slot"],
+                mode="templated" if skip_inc else _ACTION_MODE_MAP["ask_slot"],
                 directive=(
                     f"Do NOT ask for already collected slots {list(collected.keys())} or optional slots {skipped_optional}. "
                     f"Ask ONLY one question for '{next_slot}': {full_q}"

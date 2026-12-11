@@ -243,11 +243,14 @@ async def stream_groq_clauses(
                 async with client.stream("POST", url, json=payload, timeout=req_timeout) as res:
                     if res.status_code != 200:
                         body = (await res.aread()).decode("utf-8", errors="replace")
+                        if 400 <= res.status_code < 500:
+                            logger.warning(f"Groq LLM HTTP {res.status_code}: {body}")
+                        else:
+                            logger.error(f"Groq LLM HTTP {res.status_code}: {body}")
                         if res.status_code == 429 and attempt == 0 and not first_token_seen:
                             logger.warning("Groq HTTP 429; retrying once with jittered backoff.")
                             should_retry = True
                         else:
-                            logger.error(f"Groq LLM HTTP {res.status_code}: {body}")
                             break
                     else:
                         ait = res.aiter_lines().__aiter__()

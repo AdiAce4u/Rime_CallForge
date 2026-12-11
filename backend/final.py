@@ -267,8 +267,12 @@ async def _generate_rest_reply(
     turn_today = today_for(session)
     mode = decision.mode
 
-    if mode == "verbatim":
-        agent_reply = clean_tts_text(decision.question or "")
+    if mode in ("verbatim", "templated"):
+        agent_reply = (
+            clean_tts_text(DialogueManager.build_fallback_response(decision, session.state, today=turn_today))
+            if mode == "templated"
+            else clean_tts_text(decision.question or "")
+        )
         return (
             detected_key,
             profile,
@@ -277,7 +281,7 @@ async def _generate_rest_reply(
             0.0,
             0.0,
             {
-                "mode": "verbatim",
+                "mode": mode,
                 "llm_empty": False,
                 "llm_timeout": False,
                 "guard_rejected": False,
@@ -525,7 +529,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 if turn_seq != active_turn_seq:
                     continue
 
-                if mode == "verbatim" or telemetry.get("fallback_used"):
+                if mode in ("verbatim", "templated") or telemetry.get("fallback_used"):
                     cleaned_clause = clean_tts_text(clause)
                 else:
                     ok, out_clause = guard.check_clause(clause)
@@ -597,16 +601,21 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 if not sent or stop_after_this:
                     break
 
-        async def _emit_verbatim() -> None:
+        async def _emit_direct() -> None:
             telemetry["llm_ttft_ms"] = 0.0
             telemetry["llm_ms"] = 0.0
-            v_text = clean_tts_text(decision.question or "")
-            if v_text:
-                await clause_queue.put(v_text)
+            direct_raw = (
+                DialogueManager.build_fallback_response(decision, ws_session.state, today=turn_today)
+                if mode == "templated"
+                else (decision.question or "")
+            )
+            d_text = clean_tts_text(direct_raw)
+            if d_text:
+                await clause_queue.put(d_text)
             await clause_queue.put(None)
 
-        if mode == "verbatim":
-            producer_task = asyncio.create_task(_emit_verbatim())
+        if mode in ("verbatim", "templated"):
+            producer_task = asyncio.create_task(_emit_direct())
         else:
             producer_task = asyncio.create_task(
                 _call_stream_groq_compat(

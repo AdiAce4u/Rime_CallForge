@@ -684,3 +684,76 @@ def test_2f_verbatim_skips_llm_and_telemetry_logged(monkeypatch):
 def test_outcomes_m_through_s_via_replay_llm():
     from tests.replay_llm import run_all_scenarios
     assert run_all_scenarios(verbose=False) is True
+
+
+def test_3pre_filler_templated_skips_llm_and_logs_4xx_warning(monkeypatch, caplog):
+    import asyncio
+    import logging
+    from fastapi.testclient import TestClient
+    import backend.clients as clients
+    import backend.final as final
+
+    final.service_logs.clear()
+    final.session_manager.clear_all()
+    monkeypatch.setattr(final, "DEEPGRAM_API_KEY", "")
+
+    calls = 0
+
+    class SpyClient:
+        def stream(self, method, url, json=None, timeout=None):
+            nonlocal calls
+            calls += 1
+            class _R:
+                status_code = 200
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return False
+                async def aread(self): return b""
+                async def aiter_lines(self):
+                    yield _sse_chunk("Got it, Goa. What is your check-in date?")
+                    yield "data: [DONE]"
+            return _R()
+
+    async def fake_tts(text, speaker="astra", model_id="coda", lang="eng", speed=1.0):
+        return {"audio_base64": "UklGRg==", "latency_ms": 5.0}
+
+    monkeypatch.setattr(final, "get_groq_client", lambda: SpyClient())
+    monkeypatch.setattr(final, "run_tts_async", fake_tts)
+
+    with TestClient(final.app) as client:
+        r1 = client.post("/api/concierge/chat", json={"text": "I need a hotel in Goa", "session_id": "pre_fill"})
+        assert r1.status_code == 200
+        assert calls == 1
+
+        # Filler turn must be mode='templated' and NOT call the LLM
+        r2 = client.post("/api/concierge/chat", json={"text": "um", "session_id": "pre_fill"})
+        assert r2.status_code == 200
+        assert calls == 1
+        assert r2.json()["agent_reply"] == "What is your check-in date?"
+        assert final.service_logs[0]["details"]["mode"] == "templated"
+        assert final.service_logs[0]["details"]["llm_empty"] is False
+        assert final.service_logs[0]["details"]["fallback_used"] is False
+
+    # 4xx response from Groq logs at WARNING with response body
+    class Bad400Resp:
+        status_code = 400
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def aread(self): return b'{"error":"invalid reasoning_effort"}'
+
+    class Bad400Client:
+        def stream(self, method, url, json=None, timeout=None):
+            return Bad400Resp()
+
+    async def _run_400():
+        q = asyncio.Queue()
+        tel = {}
+        with caplog.at_level(logging.WARNING, logger="saarthi-voice-agent"):
+            await clients.stream_groq_clauses(
+                [{"role": "user", "content": "hi"}],
+                q,
+                tel,
+                groq_client=Bad400Client(),
+                fallback_text="fallback",
+            )
+    asyncio.run(_run_400())
+    assert any(rec.levelno == logging.WARNING and "400" in rec.message and "invalid reasoning_effort" in rec.message for rec in caplog.records)

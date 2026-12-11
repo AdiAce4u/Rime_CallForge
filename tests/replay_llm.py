@@ -97,6 +97,8 @@ async def _run_turn_async(
 
     if decision.mode == "verbatim":
         spoken_text = clean_tts_text(decision.question or "")
+    elif decision.mode == "templated":
+        spoken_text = clean_tts_text(DialogueManager.build_fallback_response(decision, sess.state, today=today))
     else:
         llm_called = True
         q: asyncio.Queue[Optional[str]] = asyncio.Queue()
@@ -248,11 +250,14 @@ def _validate_R(res: List[Dict[str, Any]], fake: ScriptedGroqClient) -> None:
 
 def _validate_S(res: List[Dict[str, Any]], fake: ScriptedGroqClient) -> None:
     st = res[-1]["state"]
-    # Two consecutive filler turns do not advance ask_counts beyond the initial Turn 1 ask
+    # Two consecutive filler turns use templated mode (no LLM call, no llm_empty/fallback flags, no ack)
+    assert fake.calls == 1
     assert st.ask_counts.get("check_in", 0) == 1
     for r_fill in res[1:]:
-        assert r_fill["fallback_used"] is True
-        # No ack phrase prepended on filler turns
+        assert r_fill["mode"] == "templated"
+        assert r_fill["llm_called"] is False
+        assert r_fill["llm_empty"] is False
+        assert r_fill["fallback_used"] is False
         assert not r_fill["spoken"].startswith(("Got it,", "Noted,", "Sure,"))
         assert r_fill["spoken"] == "What is your check-in date?"
 
@@ -306,12 +311,10 @@ def run_all_scenarios(verbose: bool = True) -> bool:
         ),
         (
             "S_two_fillers_no_ack_no_reask_advance",
-            "Two filler turns in a row skip ack and do not advance re-ask count",
+            "Two filler turns in a row speak templated question directly without calling LLM or incrementing ask_counts",
             ["I need a hotel in Goa", "um", "hmm"],
             [
                 _sse(["Got it, Goa. ", "What is your check-in date?"]),
-                _sse([]),  # simulate empty/fallback or clean repeat; test with empty triggering skip_ack fallback
-                _sse([]),
             ],
             _validate_S,
         ),
