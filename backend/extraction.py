@@ -316,7 +316,7 @@ def _clean_place(raw: str) -> str:
             masked = pat.sub(marker, masked)
 
     masked = re.split(
-        rf"(?:\s+|(?<![A-Za-z0-9_\u0900-\u097F]))(?:in\s+\d+|\d+(?:st|nd|rd|th)(?![A-Za-z0-9_])|\d+\s+(?:{_MONTH_REGEX_ALT_OR_UNIT})|{_PLACE_SPLIT_WORDS_ALT})(?![A-Za-z0-9_\u0900-\u097F])",
+        rf"(?:\s+|(?<![A-Za-z0-9_\u0900-\u097F]))(?:\d{{4}}-\d{{2}}-\d{{2}}|in\s+\d+|\d+(?:st|nd|rd|th)(?![A-Za-z0-9_])|\d+\s+(?:{_MONTH_REGEX_ALT_OR_UNIT})|{_PLACE_SPLIT_WORDS_ALT})(?![A-Za-z0-9_\u0900-\u097F])",
         masked,
         maxsplit=1,
         flags=re.IGNORECASE,

@@ -428,3 +428,63 @@ def test_4d_reask_cap_and_conflict_deadlock():
     assert cf.slots["destination"] == "Mumbai"
     assert c3.action == "confirm_booking"
     assert "Mumbai" in c3.question
+
+
+def test_4e_commit_before_reply_task_and_ordered_commits(monkeypatch):
+    import asyncio
+    from fastapi.testclient import TestClient
+    import backend.final as final
+    from backend.conversation_state import Session
+
+    # 1. Two rapid concurrent commits on the same session are queued and applied in order
+    async def _run_concurrent():
+        sess = Session(session_id="4e_order")
+        await asyncio.gather(
+            final._commit_turn_state(sess, "Book a flight from Delhi", "astra"),
+            final._commit_turn_state(sess, "to Mumbai 2026-12-20", "astra"),
+        )
+        return sess
+
+    sess_done = asyncio.run(_run_concurrent())
+    assert sess_done.state.booking_type == "flight"
+    assert sess_done.state.slots["origin"] == "Delhi"
+    assert sess_done.state.slots["destination"] == "Mumbai"
+    assert sess_done.state.slots["date"] == "2026-12-20"
+
+    # 2. Cancelling the reply task via barge-in right after commit preserves committed state
+    monkeypatch.setattr(final, "DEEPGRAM_API_KEY", "")
+    captured_sessions = []
+    orig_commit = final._commit_turn_state
+
+    async def spy_commit(session, user_text, preferred_voice):
+        captured_sessions.append(session)
+        return await orig_commit(session, user_text, preferred_voice)
+
+    async def slow_stream(messages, clause_queue, telemetry, groq_client=None, fallback_text=None):
+        try:
+            await clause_queue.put("First chunk.")
+            await asyncio.sleep(2.0)
+        finally:
+            await clause_queue.put(None)
+
+    async def fake_tts(text, speaker="astra", model_id="coda", lang="eng", speed=1.0):
+        return {"audio_base64": "UklGRg==", "latency_ms": 5.0}
+
+    monkeypatch.setattr(final, "_commit_turn_state", spy_commit)
+    monkeypatch.setattr(final, "stream_groq_clauses", slow_stream)
+    monkeypatch.setattr(final, "run_tts_async", fake_tts)
+
+    with TestClient(final.app) as client:
+        with client.websocket_connect("/ws/voice") as ws:
+            ws.send_json({"type": "text_input", "text": "Book a flight from Delhi to Mumbai 2026-12-20"})
+            chunk = ws.receive_json()
+            assert chunk["type"] == "audio_chunk"
+            ws.send_json({"type": "barge_in"})
+            barge = ws.receive_json()
+            assert barge["type"] == "barge_in"
+
+    ws_sess = captured_sessions[0]
+    assert ws_sess.state.booking_type == "flight"
+    assert ws_sess.state.slots["origin"] == "Delhi"
+    assert ws_sess.state.slots["destination"] == "Mumbai"
+    assert ws_sess.state.slots["date"] == "2026-12-20"

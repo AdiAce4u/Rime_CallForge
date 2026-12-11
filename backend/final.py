@@ -67,7 +67,7 @@ from backend.config import (
 )
 from backend.conversation_state import ConversationState, Session, SessionManager
 from backend.dates import today_for
-from backend.dialogue_manager import DialogueManager, build_response_messages
+from backend.dialogue_manager import DialogueDecision, DialogueManager, build_response_messages
 from backend.logs import get_log_summary, record_log, service_logs
 from backend.text_utils import (
     build_language_directive,
@@ -178,6 +178,38 @@ def _log_turn_diagnostics(transcript: str, state: ConversationState) -> None:
         state.get_missing_slots(),
         state.booking_type,
     )
+
+
+async def _commit_turn_state(
+    session: Session,
+    user_text: str,
+    preferred_voice: Optional[str],
+) -> tuple[str, Dict[str, str], DialogueDecision, List[Dict[str, str]]]:
+    """Commit state extraction and dialogue decision under session.async_lock before any reply task starts."""
+    async with session.async_lock():
+        is_fresh = len(session.history) == 0 and session.state.last_extraction is None
+        detected_key = detect_language_from_text(
+            user_text,
+            default_language=session.state.language,
+            min_margin=1 if is_fresh else 2,
+        )
+        profile = resolve_voice_profile(detected_key, preferred_voice)
+        turn_today = today_for(session)
+        session.state.process_user_utterance(
+            user_text,
+            language=detected_key,
+            today=turn_today,
+        )
+        _log_turn_diagnostics(user_text, session.state)
+        decision = DialogueManager.decide(session.state, today=turn_today)
+        llm_messages = build_response_messages(
+            session=session,
+            user_text=user_text,
+            decision=decision,
+            system_prompt=load_system_prompt(),
+            language_directive=build_language_directive(detected_key),
+        )
+        return detected_key, profile, decision, llm_messages
 
 
 def _is_filler_only(text: str) -> bool:
@@ -346,39 +378,21 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         active_turn_task = None
         await safe_send_json({"type": "barge_in", "min_turn_seq": active_turn_seq})
 
-    async def run_turn_pipeline(user_text: str, stt_ms: float, turn_start: float, turn_seq: int) -> None:
+    async def run_turn_pipeline(
+        user_text: str,
+        stt_ms: float,
+        turn_start: float,
+        turn_seq: int,
+        detected_key: str,
+        profile: Dict[str, str],
+        decision: DialogueDecision,
+        llm_messages: List[Dict[str, str]],
+    ) -> None:
         nonlocal barge_in_sent, active_agent_text
         turn_id = uuid.uuid4().hex[:12]
         active_agent_text = ""
-
-        async with ws_session.async_lock():
-            is_fresh = len(ws_session.history) == 0 and ws_session.state.last_extraction is None
-            detected_key = detect_language_from_text(
-                user_text,
-                default_language=ws_session.state.language,
-                min_margin=1 if is_fresh else 2,
-            )
-            profile = resolve_voice_profile(detected_key, preferred_voice)
-            speaker = profile["speaker"]
-            rime_lang = profile["lang"]
-
-            system_prompt = load_system_prompt()
-            lang_directive = build_language_directive(detected_key)
-            turn_today = today_for(ws_session)
-            ws_session.state.process_user_utterance(
-                user_text,
-                language=detected_key,
-                today=turn_today,
-            )
-            _log_turn_diagnostics(user_text, ws_session.state)
-            decision = DialogueManager.decide(ws_session.state, today=turn_today)
-            llm_messages = build_response_messages(
-                session=ws_session,
-                user_text=user_text,
-                decision=decision,
-                system_prompt=system_prompt,
-                language_directive=lang_directive,
-            )
+        speaker = profile["speaker"]
+        rime_lang = profile["lang"]
 
         clause_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
         telemetry: Dict[str, Any] = {"llm_ttft_ms": None, "llm_ms": None}
@@ -520,12 +534,26 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         if is_busy and not barge_in_sent:
             await trigger_barge_in()
         barge_in_sent = False
+        # Commit state synchronously under session async lock BEFORE creating the reply task
+        detected_key, profile, decision, llm_messages = await asyncio.shield(
+            _commit_turn_state(ws_session, user_text, preferred_voice)
+        )
         active_turn_seq += 1
         my_seq = active_turn_seq
         await cancel_task(active_turn_task)
         active_turn_task = asyncio.create_task(
-            run_turn_pipeline(user_text, stt_ms=stt_ms, turn_start=turn_start, turn_seq=my_seq)
+            run_turn_pipeline(
+                user_text,
+                stt_ms=stt_ms,
+                turn_start=turn_start,
+                turn_seq=my_seq,
+                detected_key=detected_key,
+                profile=profile,
+                decision=decision,
+                llm_messages=llm_messages,
+            )
         )
+        await asyncio.sleep(0)
 
     def _measure_stt_ms(now: float) -> float:
         # 1. Prefer exact PCM16 audio-cursor matching against Deepgram's (start + duration)
@@ -816,32 +844,9 @@ async def handle_concierge_chat(req: ChatRequest):
         raise HTTPException(status_code=400, detail="Empty text")
 
     session = session_manager.get_session(req.session_id)
-    async with session.async_lock():
-        is_fresh = len(session.history) == 0 and session.state.last_extraction is None
-        detected_key = detect_language_from_text(
-            user_text,
-            default_language=session.state.language,
-            min_margin=1 if is_fresh else 2,
-        )
-        profile = resolve_voice_profile(detected_key, req.voice)
-        speaker = profile["speaker"]
-        rime_lang = profile["lang"]
-
-        turn_today = today_for(session)
-        session.state.process_user_utterance(
-            user_text,
-            language=detected_key,
-            today=turn_today,
-        )
-        _log_turn_diagnostics(user_text, session.state)
-        decision = DialogueManager.decide(session.state, today=turn_today)
-        conversation = build_response_messages(
-            session=session,
-            user_text=user_text,
-            decision=decision,
-            system_prompt=load_system_prompt(),
-            language_directive=build_language_directive(detected_key),
-        )
+    detected_key, profile, _decision, conversation = await _commit_turn_state(session, user_text, req.voice)
+    speaker = profile["speaker"]
+    rime_lang = profile["lang"]
 
     llm_res = await run_llm_async(conversation)
     agent_reply = llm_res["text"]
@@ -908,32 +913,9 @@ async def handle_audio_turn(
         }
 
     session = session_manager.get_session(session_id)
-    async with session.async_lock():
-        is_fresh = len(session.history) == 0 and session.state.last_extraction is None
-        detected_key = detect_language_from_text(
-            user_transcript,
-            default_language=session.state.language,
-            min_margin=1 if is_fresh else 2,
-        )
-        profile = resolve_voice_profile(detected_key, voice)
-        speaker = profile["speaker"]
-        rime_lang = profile["lang"]
-
-        turn_today = today_for(session)
-        session.state.process_user_utterance(
-            user_transcript,
-            language=detected_key,
-            today=turn_today,
-        )
-        _log_turn_diagnostics(user_transcript, session.state)
-        decision = DialogueManager.decide(session.state, today=turn_today)
-        conversation = build_response_messages(
-            session=session,
-            user_text=user_transcript,
-            decision=decision,
-            system_prompt=load_system_prompt(),
-            language_directive=build_language_directive(detected_key),
-        )
+    detected_key, profile, _decision, conversation = await _commit_turn_state(session, user_transcript, voice)
+    speaker = profile["speaker"]
+    rime_lang = profile["lang"]
 
     llm_res = await run_llm_async(conversation)
     agent_reply = llm_res["text"]
