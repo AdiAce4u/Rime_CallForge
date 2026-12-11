@@ -661,6 +661,7 @@ def test_2f_verbatim_skips_llm_and_telemetry_logged(monkeypatch):
         with client.websocket_connect("/ws/voice") as ws:
             # Verbatim confirm turn on WS -> LLM not called
             ws.send_json({"type": "text_input", "text": "Hotel in Goa from 12th to 15th December"})
+            assert ws.receive_json()["type"] == "form_state"
             ev_chunk = ws.receive_json()
             assert ev_chunk["type"] == "audio_chunk"
             assert "Shall I confirm?" in ev_chunk["text"]
@@ -670,6 +671,7 @@ def test_2f_verbatim_skips_llm_and_telemetry_logged(monkeypatch):
 
             # Guard-rejected llm_phrase turn -> fallback spoken & telemetry flagged
             ws.send_json({"type": "text_input", "text": "Actually book a flight to Mumbai"})
+            assert ws.receive_json()["type"] == "form_state"
             ev_fb = ws.receive_json()
             assert ev_fb["type"] == "audio_chunk"
             assert "booked" not in ev_fb["text"].lower()

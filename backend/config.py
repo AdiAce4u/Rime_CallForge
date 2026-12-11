@@ -67,6 +67,7 @@ GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 PORT = int(os.getenv("PORT", "8000"))
 HOST = os.getenv("HOST", "0.0.0.0")
 MAX_HISTORY_MESSAGES = 20
+FORM_PREVIEW_ENABLED = os.getenv("FORM_PREVIEW_ENABLED", "false").lower() in ("1", "true", "yes")
 
 # -----------------------------------------------------------------------------
 # Multilingual Voice Profiles (Rime Coda Catalog)

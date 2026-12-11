@@ -16,6 +16,7 @@ import asyncio
 import base64
 from collections import deque
 from contextlib import asynccontextmanager
+import copy
 import inspect
 import json
 from pathlib import Path
@@ -51,6 +52,7 @@ from backend.clients import (
 from backend.config import (
     DEEPGRAM_API_KEY,
     DEEPGRAM_MODEL,
+    FORM_PREVIEW_ENABLED,
     FRONTEND_DIR,
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
@@ -68,7 +70,10 @@ from backend.config import (
 from backend.conversation_state import ConversationState, Session, SessionManager
 from backend.dates import today_for
 from backend.dialogue_manager import DialogueDecision, DialogueManager, build_response_messages
+from backend.extraction import BOOKING_SLOT_SCHEMAS, IntentSlotExtractor
+from backend.form import form_payload, format_slot_display, localized_error_message
 from backend.guard import OutputGuard
+from backend.state_validator import SlotValidator
 from backend.logs import get_log_summary, record_log, service_logs
 from backend.text_utils import (
     build_language_directive,
@@ -262,9 +267,11 @@ async def _generate_rest_reply(
     user_text: str,
     preferred_voice: Optional[str],
 ) -> tuple[str, Dict[str, str], DialogueDecision, str, float, float, Dict[str, Any]]:
-    """Run state commit + mode-aware reply generation (verbatim vs guarded llm_phrase) for REST endpoints."""
+    """Run state commit + mode-aware reply generation (verbatim/templated vs guarded llm_phrase) for REST endpoints."""
     detected_key, profile, decision, conversation = await _commit_turn_state(session, user_text, preferred_voice)
     turn_today = today_for(session)
+    async with session.async_lock():
+        f_state = form_payload(session.state, lang=detected_key, today=turn_today)
     mode = decision.mode
 
     if mode in ("verbatim", "templated"):
@@ -286,6 +293,7 @@ async def _generate_rest_reply(
                 "llm_timeout": False,
                 "guard_rejected": False,
                 "fallback_used": False,
+                "form_state": f_state,
             },
         )
 
@@ -314,6 +322,7 @@ async def _generate_rest_reply(
             "llm_timeout": bool(llm_res.get("llm_timeout", False)),
             "guard_rejected": guard.rejected,
             "fallback_used": bool(llm_res.get("fallback_used", False) or guard.rejected),
+            "form_state": f_state,
         },
     )
 
@@ -433,6 +442,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
     last_interim_snapshot = ""
     last_committed_norm = ""
     last_committed_ts = 0.0
+    last_preview_ts = 0.0
+    last_preview_text = ""
 
     is_pcm16 = encoding == "linear16"
     sample_rate_hz = int(sample_rate) if (sample_rate and sample_rate.isdigit()) else 16000
@@ -705,10 +716,18 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         if is_busy and not barge_in_sent:
             await trigger_barge_in()
         barge_in_sent = False
+        had_booking_before = ws_session.state.booking_type is not None
         # Commit state synchronously under session async lock BEFORE creating the reply task
         detected_key, profile, decision, llm_messages = await asyncio.shield(
             _commit_turn_state(ws_session, user_text, preferred_voice)
         )
+        async with ws_session.async_lock():
+            f_state = form_payload(ws_session.state, lang=detected_key, today=today_for(ws_session))
+        if f_state is not None:
+            await safe_send_json(f_state)
+        elif had_booking_before:
+            await safe_send_json({"type": "form_clear"})
+
         active_turn_seq += 1
         my_seq = active_turn_seq
         await cancel_task(active_turn_task)
@@ -722,6 +741,36 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 profile=profile,
                 decision=decision,
                 llm_messages=llm_messages,
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    async def spawn_verbatim_turn(
+        user_text: str,
+        detected_key: str,
+        profile: Dict[str, str],
+        decision: DialogueDecision,
+    ) -> None:
+        nonlocal active_turn_task, active_turn_seq, barge_in_sent
+        is_busy = (active_turn_task is not None and not active_turn_task.done()) or client_agent_playing
+        if is_busy and not barge_in_sent:
+            await trigger_barge_in()
+        barge_in_sent = False
+        decision.mode = "verbatim"
+        active_turn_seq += 1
+        my_seq = active_turn_seq
+        await cancel_task(active_turn_task)
+        active_turn_task = asyncio.create_task(
+            run_turn_pipeline(
+                user_text,
+                stt_ms=0.0,
+                turn_start=time.perf_counter(),
+                turn_seq=my_seq,
+                detected_key=detected_key,
+                profile=profile,
+                decision=decision,
+                llm_messages=[],
             )
         )
         await asyncio.sleep(0)
@@ -751,10 +800,11 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         return 1.0
 
     async def commit_accumulated_utterance() -> None:
-        nonlocal final_utterance_parts, last_interim_snapshot, last_interim_ts, speech_started_ts, last_speech_end_sec, last_committed_norm, last_committed_ts
+        nonlocal final_utterance_parts, last_interim_snapshot, last_interim_ts, speech_started_ts, last_speech_end_sec, last_committed_norm, last_committed_ts, last_preview_text
         full_utterance = " ".join(final_utterance_parts).strip()
         final_utterance_parts.clear()
         last_interim_snapshot = ""
+        last_preview_text = ""
         if not full_utterance:
             last_interim_ts = None
             speech_started_ts = None
@@ -808,7 +858,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         logger.warning("DEEPGRAM_API_KEY not configured; /ws/voice running in text-only mode.")
 
     async def browser_to_deepgram() -> None:
-        nonlocal preferred_voice, client_agent_playing, last_audio_ts, cumulative_audio_sec, client_closed
+        nonlocal preferred_voice, client_agent_playing, last_audio_ts, cumulative_audio_sec, client_closed, active_turn_task
         try:
             while True:
                 msg = await websocket.receive()
@@ -858,6 +908,171 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                         active_turn_task = None
                         async with ws_session.async_lock():
                             ws_session.clear()
+                        await safe_send_json({"type": "form_clear"})
+                    elif msg_type == "form_sync":
+                        async with ws_session.async_lock():
+                            sync_payload = form_payload(
+                                ws_session.state,
+                                lang=ws_session.state.language,
+                                today=today_for(ws_session),
+                            )
+                        await safe_send_json(sync_payload if sync_payload is not None else {"type": "form_clear"})
+                    elif msg_type == "slot_edit":
+                        slot_name = payload.get("slot")
+                        raw_edit_val = payload.get("value")
+                        edit_decision: Optional[DialogueDecision] = None
+                        edit_profile: Optional[Dict[str, str]] = None
+                        edit_form_payload: Optional[Dict[str, Any]] = None
+                        edit_err_payload: Optional[Dict[str, Any]] = None
+                        edit_lang = "eng"
+
+                        async with ws_session.async_lock():
+                            st = ws_session.state
+                            edit_lang = st.language if st.language in ("eng", "hin", "spa") else "eng"
+                            btype = st.booking_type
+                            schema = BOOKING_SLOT_SCHEMAS.get(btype or "", {})
+                            valid_schema_slots = set(schema.get("required", []) + schema.get("optional", []))
+
+                            if not btype or not isinstance(slot_name, str) or slot_name not in valid_schema_slots:
+                                edit_err_payload = {
+                                    "type": "form_error",
+                                    "slot": slot_name,
+                                    "code": "unknown_slot",
+                                    "message": localized_error_message("unknown_slot", edit_lang),
+                                }
+                            else:
+                                turn_today = today_for(ws_session)
+                                is_empty_edit = raw_edit_val is None or (isinstance(raw_edit_val, str) and not raw_edit_val.strip())
+                                if is_empty_edit:
+                                    if slot_name in st.derived_slots:
+                                        edit_err_payload = {
+                                            "type": "form_error",
+                                            "slot": slot_name,
+                                            "code": "cannot_clear_derived",
+                                            "message": localized_error_message("cannot_clear_derived", edit_lang),
+                                        }
+                                    else:
+                                        st.clear_slot(slot_name)
+                                        if st.active_intent == "confirming":
+                                            st.active_intent = "booking"
+                                        st.turn_counter += 1
+                                        st.summary_presented_turn = None
+                                        st.last_turn_had_progress = True
+                                        st.last_update_result = None
+                                        edit_form_payload = form_payload(st, lang=edit_lang, today=turn_today)
+                                        edit_decision = DialogueManager.decide(st, today=turn_today)
+                                        edit_profile = resolve_voice_profile(edit_lang, preferred_voice)
+                                else:
+                                    # Snapshot mutable fields so failed validation or cross-conflict leaves state untouched
+                                    snap_slots = dict(st.slots)
+                                    snap_statuses = dict(st.slot_statuses)
+                                    snap_confirmed = set(st.confirmed_slots)
+                                    snap_derived = set(st.derived_slots)
+                                    snap_conflicts = list(st.conflicts)
+                                    snap_corr_hist = list(st.correction_history)
+                                    snap_ask_counts = dict(st.ask_counts)
+                                    snap_slot_errors = dict(st.last_slot_errors)
+                                    snap_summary_turn = st.summary_presented_turn
+
+                                    edit_val: Any = raw_edit_val
+                                    if slot_name in ("nights", "passengers", "guests") and isinstance(raw_edit_val, str):
+                                        s_stripped = raw_edit_val.strip()
+                                        if s_stripped.lstrip("+-").isdigit():
+                                            edit_val = int(s_stripped)
+
+                                    st.validation_errors.clear()
+                                    ok = st.update_slot(
+                                        slot_name,
+                                        edit_val,
+                                        confirmed=True,
+                                        verified=True,
+                                        confidence=1.0,
+                                        is_correction=True,
+                                        today=turn_today,
+                                        run_derive=True,
+                                    )
+                                    err_code: Optional[str] = None
+                                    err_reason: Optional[str] = None
+                                    if not ok:
+                                        v_err = st.validation_errors[-1] if st.validation_errors else None
+                                        err_code = (v_err.code if v_err else None) or "invalid_value"
+                                        err_reason = v_err.reason if v_err else None
+                                    else:
+                                        cross = SlotValidator.detect_cross_slot_conflicts(st.get_collected_slots(), btype)
+                                        if cross:
+                                            err_code = "same_origin_destination"
+                                            err_reason = cross[0].message
+                                            ok = False
+
+                                    if not ok:
+                                        st.slots = snap_slots
+                                        st.slot_statuses = snap_statuses
+                                        st.confirmed_slots = snap_confirmed
+                                        st.derived_slots = snap_derived
+                                        st.conflicts = snap_conflicts
+                                        st.correction_history = snap_corr_hist
+                                        st.ask_counts = snap_ask_counts
+                                        st.last_slot_errors = snap_slot_errors
+                                        st.summary_presented_turn = snap_summary_turn
+                                        st.validation_errors.clear()
+                                        edit_err_payload = {
+                                            "type": "form_error",
+                                            "slot": slot_name,
+                                            "code": err_code or "invalid_value",
+                                            "message": localized_error_message(err_code, edit_lang, err_reason),
+                                        }
+                                    else:
+                                        if st.active_intent == "confirming":
+                                            st.active_intent = "booking"
+                                        st.turn_counter += 1
+                                        st.summary_presented_turn = None
+                                        st.last_turn_had_progress = True
+                                        st.last_update_result = None
+                                        edit_form_payload = form_payload(st, lang=edit_lang, today=turn_today)
+                                        edit_decision = DialogueManager.decide(st, today=turn_today)
+                                        edit_profile = resolve_voice_profile(edit_lang, preferred_voice)
+
+                        if edit_err_payload is not None:
+                            await safe_send_json(edit_err_payload)
+                        elif edit_form_payload is not None and edit_decision is not None and edit_profile is not None:
+                            await safe_send_json(edit_form_payload)
+                            await spawn_verbatim_turn(f"Updated {slot_name}", edit_lang, edit_profile, edit_decision)
+                    elif msg_type == "form_confirm":
+                        conf_form_payload: Optional[Dict[str, Any]] = None
+                        conf_decision: Optional[DialogueDecision] = None
+                        conf_profile: Optional[Dict[str, str]] = None
+                        conf_err_payload: Optional[Dict[str, Any]] = None
+                        conf_lang = "eng"
+                        async with ws_session.async_lock():
+                            st = ws_session.state
+                            conf_lang = st.language if st.language in ("eng", "hin", "spa") else "eng"
+                            if not st.confirm_from_ui():
+                                conf_err_payload = {
+                                    "type": "form_error",
+                                    "slot": None,
+                                    "code": "incomplete",
+                                    "message": localized_error_message("incomplete", conf_lang),
+                                }
+                            else:
+                                st.turn_counter += 1
+                                turn_today = today_for(ws_session)
+                                conf_form_payload = form_payload(st, lang=conf_lang, today=turn_today)
+                                conf_decision = DialogueManager.decide(st, today=turn_today)
+                                conf_profile = resolve_voice_profile(conf_lang, preferred_voice)
+                        if conf_err_payload is not None:
+                            await safe_send_json(conf_err_payload)
+                        elif conf_form_payload is not None and conf_decision is not None and conf_profile is not None:
+                            await safe_send_json(conf_form_payload)
+                            await spawn_verbatim_turn("Confirm booking", conf_lang, conf_profile, conf_decision)
+                    elif msg_type == "form_cancel":
+                        async with ws_session.async_lock():
+                            cancel_lang = ws_session.state.language if ws_session.state.language in ("eng", "hin", "spa") else "eng"
+                            ws_session.state.reset()
+                            ws_session.state.active_intent = "canceling"
+                            cancel_decision = DialogueManager.decide(ws_session.state, today=today_for(ws_session))
+                            cancel_profile = resolve_voice_profile(cancel_lang, preferred_voice)
+                        await safe_send_json({"type": "form_clear"})
+                        await spawn_verbatim_turn("Cancel booking", cancel_lang, cancel_profile, cancel_decision)
         except WebSocketDisconnect:
             client_closed = True
         except asyncio.CancelledError:
@@ -867,7 +1082,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             client_closed = True
 
     async def deepgram_to_browser() -> None:
-        nonlocal pending_commit_task, last_interim_snapshot, last_interim_ts, speech_started_ts, last_speech_end_sec
+        nonlocal pending_commit_task, last_interim_snapshot, last_interim_ts, speech_started_ts, last_speech_end_sec, last_preview_ts, last_preview_text
         if dg_ws is None:
             return
         try:
@@ -921,6 +1136,29 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                         last_interim_ts = now
 
                     await safe_send_json({"type": "transcript", "text": combined, "is_final": False})
+
+                    if (
+                        FORM_PREVIEW_ENABLED
+                        and combined
+                        and combined != last_preview_text
+                        and (now - last_preview_ts) >= 0.3
+                    ):
+                        last_preview_ts = now
+                        last_preview_text = combined
+                        preview_lang = ws_session.state.language
+                        preview_state = copy.deepcopy(ws_session.state)
+                        prev_ext = IntentSlotExtractor.extract(
+                            combined,
+                            state=preview_state,
+                            language=preview_lang,
+                            today=today_for(ws_session),
+                        )
+                        if prev_ext.slot_updates:
+                            preview_slots = {
+                                upd.slot: format_slot_display(upd.slot, upd.value, preview_lang)
+                                for upd in prev_ext.slot_updates
+                            }
+                            await safe_send_json({"type": "form_preview", "slots": preview_slots})
 
                 elif is_final:
                     if transcript:
@@ -1040,6 +1278,7 @@ async def handle_concierge_chat(req: ChatRequest):
         "total_ms": round((time.perf_counter() - turn_start) * 1000, 1),
     }
 
+    form_state = tel_details.pop("form_state", None)
     record_log(
         log_type="Voice Concierge",
         action="Text Chat Turn",
@@ -1055,6 +1294,7 @@ async def handle_concierge_chat(req: ChatRequest):
         "audio_base64": tts_res["audio_base64"],
         "detected_language": detected_key,
         "speaker": speaker,
+        "form_state": form_state,
         "latency": latency_breakdown,
     }
 
@@ -1108,6 +1348,7 @@ async def handle_audio_turn(
         "total_ms": round((time.perf_counter() - turn_start) * 1000, 1),
     }
 
+    form_state = tel_details.pop("form_state", None)
     record_log(
         log_type="Voice Concierge",
         action="Audio Turn",
@@ -1123,6 +1364,7 @@ async def handle_audio_turn(
         "audio_base64": tts_res["audio_base64"],
         "detected_language": detected_key,
         "speaker": speaker,
+        "form_state": form_state,
         "latency": latency_breakdown,
     }
 

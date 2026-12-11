@@ -214,6 +214,7 @@ def test_5_and_6_ws_duplicates_and_llm_tts_interruptions(monkeypatch):
             })
 
             # Interrupt during Turn 1 LLM generation
+            assert ws.receive_json()["type"] == "form_state"
             fake_dg.push_message({
                 "type": "Results",
                 "is_final": False,
@@ -232,6 +233,7 @@ def test_5_and_6_ws_duplicates_and_llm_tts_interruptions(monkeypatch):
             })
             assert ws.receive_json() == {"type": "transcript", "text": "From Delhi", "is_final": True}
 
+            assert ws.receive_json()["type"] == "form_state"
             c2 = ws.receive_json()
             assert c2["type"] == "audio_chunk"
             assert c2["turn_seq"] >= barge1["min_turn_seq"]
@@ -258,6 +260,7 @@ def test_5_and_6_ws_duplicates_and_llm_tts_interruptions(monkeypatch):
                 "channel": {"alternatives": [{"transcript": "Actually change to Pune"}]},
             })
             assert ws.receive_json() == {"type": "transcript", "text": "Actually change to Pune", "is_final": True}
+            assert ws.receive_json()["type"] == "form_state"
             c3 = ws.receive_json()
             assert c3["type"] == "audio_chunk"
             assert c3["turn_seq"] >= barge2["min_turn_seq"]

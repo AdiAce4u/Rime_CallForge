@@ -194,6 +194,7 @@ def test_ws_voice_streaming_multiturn_and_clause_splitting(monkeypatch):
                 "channel": {"alternatives": [{"transcript": "Book a cab"}]},
             })
             assert ws.receive_json() == {"type": "transcript", "text": "Book a cab", "is_final": True}
+            assert ws.receive_json()["type"] == "form_state"
 
             chunk0 = ws.receive_json()
             assert chunk0["type"] == "audio_chunk"
@@ -211,6 +212,7 @@ def test_ws_voice_streaming_multiturn_and_clause_splitting(monkeypatch):
             assert ws.receive_json()["type"] == "turn_complete"
 
             ws.send_json({"type": "text_input", "text": "To Delhi Airport"})
+            assert ws.receive_json()["type"] == "form_state"
             c2_0 = ws.receive_json()
             assert c2_0["type"] == "audio_chunk"
             assert c2_0["latency"]["stt_ms"] == 0.0
@@ -258,6 +260,7 @@ def test_ws_voice_barge_in_cancels_inflight_generation(monkeypatch):
             })
             t_msg = ws.receive_json()
             assert t_msg["type"] == "transcript" and t_msg["is_final"] is True
+            assert ws.receive_json()["type"] == "form_state"
 
             # Raw SpeechStarted and filler sound should NOT falsely trigger barge_in
             fake_dg.push_message({"type": "SpeechStarted"})
@@ -327,6 +330,7 @@ def test_ws_voice_interim_barge_in_and_multisegment_utterance(monkeypatch):
                 "channel": {"alternatives": [{"transcript": "cab"}]},
             })
             assert ws.receive_json() == {"type": "transcript", "text": "Book a cab", "is_final": True}
+            assert ws.receive_json()["type"] == "form_state"
 
             assert ws.receive_json()["type"] == "audio_chunk"
             assert ws.receive_json()["type"] == "turn_complete"
@@ -385,6 +389,7 @@ def test_ws_voice_stt_ms_accuracy_and_total_ms(monkeypatch):
             })
             t_msg = ws.receive_json()
             assert t_msg == {"type": "transcript", "text": "Book a cab.", "is_final": True}
+            assert ws.receive_json()["type"] == "form_state"
 
             chunk = ws.receive_json()
             done = ws.receive_json()
@@ -434,6 +439,7 @@ def test_ws_interruption_preserves_state_discards_stale_tts_and_deduplicates_stt
                 "channel": {"alternatives": [{"transcript": "Book a flight to Mumbai"}]},
             })
             assert ws.receive_json() == {"type": "transcript", "text": "Book a flight to Mumbai", "is_final": True}
+            assert ws.receive_json()["type"] == "form_state"
 
             # 2. Duplicate STT final transcript within 2.5s must be deduplicated
             fake_dg.push_message({
@@ -466,6 +472,7 @@ def test_ws_interruption_preserves_state_discards_stale_tts_and_deduplicates_stt
             })
             final_ev = ws.receive_json()
             assert final_ev == {"type": "transcript", "text": "Actually from Bangalore", "is_final": True}
+            assert ws.receive_json()["type"] == "form_state"
 
             chunk_ev = ws.receive_json()
             assert chunk_ev["type"] == "audio_chunk"

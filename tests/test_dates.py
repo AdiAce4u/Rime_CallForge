@@ -147,11 +147,13 @@ def test_ws_config_timezone_validation_and_fallback(monkeypatch):
         with client.websocket_connect("/ws/voice") as ws:
             ws.send_json({"type": "config", "timezone": "America/New_York"})
             ws.send_json({"type": "text_input", "text": "Book a flight from Delhi to Mumbai tomorrow"})
+            assert ws.receive_json()["type"] == "form_state"
             assert ws.receive_json()["type"] == "audio_chunk"
             assert ws.receive_json()["type"] == "turn_complete"
 
             ws.send_json({"type": "config", "timezone": "Not/A_Timezone"})
             ws.send_json({"type": "text_input", "text": "Actually change destination to Pune"})
+            assert ws.receive_json()["type"] == "form_state"
             assert ws.receive_json()["type"] == "audio_chunk"
             assert ws.receive_json()["type"] == "turn_complete"
 

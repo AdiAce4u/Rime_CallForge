@@ -479,6 +479,7 @@ def test_4e_commit_before_reply_task_and_ordered_commits(monkeypatch):
     with TestClient(final.app) as client:
         with client.websocket_connect("/ws/voice") as ws:
             ws.send_json({"type": "text_input", "text": "Book a flight from Delhi to Mumbai"})
+            assert ws.receive_json()["type"] == "form_state"
             chunk = ws.receive_json()
             assert chunk["type"] == "audio_chunk"
             assert reply_running.is_set()
