@@ -221,6 +221,8 @@ class ExtractedSlotUpdate(BaseModel):
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
     verified: bool = True
     is_correction: bool = False
+    source: Literal["regex", "llm"] = "regex"
+    confirmed_override: Optional[bool] = None
 
     @field_validator("slot")
     @classmethod
@@ -278,6 +280,7 @@ _PLACE_SPLIT_WORDS_ALT = "|".join(
         {
             "on", "for", "at", "tomorrow", "today", "yesterday", "tonight", "now", "immediately",
             "next", "this", "from", "till", "until", "by", "with", "please", "instead", "actually",
+            "arriving", "departing", "returning", "landing", "leaving", "staying", "checking",
             "del", "desde", "al", "para", "hasta", "de la", "en", "el", "la",
             "mañana", "manana", "pasado mañana", "hoy", "ahora",
             "के लिए", "को", "तक", "में", "पर", "से", "जाना", "चाहिए", "आज", "कल", "परसों", "अभी", "तुरंत", "कर दो",

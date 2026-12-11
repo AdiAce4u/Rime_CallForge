@@ -570,10 +570,11 @@ class ConversationState:
         self.conflicts = [c for c in self.conflicts if c.conflict_type == "confirmed_slot_conflict"]
 
         for upd in extraction.slot_updates:
+            upd_confirmed = True if upd.confirmed_override is None else bool(upd.confirmed_override)
             updated = self.update_slot(
                 upd.slot,
                 upd.value,
-                confirmed=True,
+                confirmed=upd_confirmed,
                 verified=upd.verified,
                 confidence=upd.confidence,
                 is_correction=bool(extraction.is_correction or upd.is_correction),

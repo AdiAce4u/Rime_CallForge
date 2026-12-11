@@ -54,6 +54,9 @@ GROQ_MAX_TOKENS_BY_LANG: Dict[str, int] = {
 }
 GROQ_FIRST_TOKEN_TIMEOUT_SEC = float(os.getenv("GROQ_FIRST_TOKEN_TIMEOUT_SEC", "4.0"))
 GROQ_TOTAL_TIMEOUT_SEC = float(os.getenv("GROQ_TOTAL_TIMEOUT_SEC", "8.0"))
+LLM_EXTRACT_ENABLED = os.getenv("LLM_EXTRACT_ENABLED", "true").lower() in ("1", "true", "yes")
+LLM_EXTRACT_MODEL = os.getenv("LLM_EXTRACT_MODEL", GROQ_MODEL)
+LLM_EXTRACT_TIMEOUT_SEC = float(os.getenv("LLM_EXTRACT_TIMEOUT_SEC", "1.5"))
 
 RIME_API_KEY = os.getenv("RIME_API_KEY", "")
 RIME_MODEL_ID = os.getenv("RIME_MODEL_ID", "coda")

@@ -255,6 +255,10 @@ def resolve_date(text: str, today: date, lang: str = "eng") -> Optional[str]:
         days_to_next_monday = 7 - today.weekday()
         return (today + timedelta(days=days_to_next_monday + target_wd)).isoformat()
 
+    # Do not match bare weekday when followed by "after next" (deferred to hybrid extractor)
+    if re.search(rf"{_BOUNDARY_L}(?:{_WEEKDAY_REGEX_ALT})\s+after\s+next{_BOUNDARY_R}", lower):
+        return None
+
     # 5. Bare weekday -> next occurrence strictly after today
     m_bare_wd = re.search(rf"{_BOUNDARY_L}({_WEEKDAY_REGEX_ALT}){_BOUNDARY_R}", lower)
     if m_bare_wd:
