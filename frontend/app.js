@@ -84,11 +84,19 @@ function setupVoiceSelector() {
   updateLanguagePill(state.selectedVoice);
 }
 
+function getClientTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
+  } catch (e) {
+    return "Asia/Kolkata";
+  }
+}
+
 function onVoiceSelectionChanged(voiceId) {
   state.selectedVoice = voiceId;
   updateLanguagePill(voiceId);
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(JSON.stringify({ type: "config", voice: voiceId }));
+    state.ws.send(JSON.stringify({ type: "config", voice: voiceId, timezone: getClientTimezone() }));
   }
 }
 
@@ -516,6 +524,10 @@ async function startContinuousMic() {
       }
 
       if (statusText) statusText.textContent = "I'm listening...";
+
+      try {
+        ws.send(JSON.stringify({ type: "config", voice: state.selectedVoice, timezone: getClientTimezone() }));
+      } catch (e) {}
 
       if (useWorklet) {
         const workletNode = new AudioWorkletNode(captureCtx, "pcm16-capture-processor");

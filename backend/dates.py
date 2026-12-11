@@ -171,13 +171,18 @@ def _resolve_month_day(month_token: str, day_num: int, today: date, explicit_yea
     if not month_num or day_num < 1 or day_num > 31:
         return None
     if explicit_year is not None:
-        year = explicit_year
-    else:
-        year = today.year if (month_num, day_num) >= (today.month, today.day) else today.year + 1
-    try:
-        return date(year, month_num, day_num).isoformat()
-    except ValueError:
-        return None
+        try:
+            return date(explicit_year, month_num, day_num).isoformat()
+        except ValueError:
+            return None
+
+    start_year = today.year if (month_num, day_num) >= (today.month, today.day) else today.year + 1
+    for offset in range(4):
+        try:
+            return date(start_year + offset, month_num, day_num).isoformat()
+        except ValueError:
+            continue
+    return None
 
 
 def resolve_date(text: str, today: date, lang: str = "eng") -> Optional[str]:

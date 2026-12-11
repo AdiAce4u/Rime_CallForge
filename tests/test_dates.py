@@ -18,9 +18,11 @@ def test_resolve_date_month_day_and_rollover():
     assert resolve_date("12th of December", FROZEN_TODAY, "eng") == "2026-12-12"
     assert resolve_date("5 January", FROZEN_TODAY, "eng") == "2027-01-05"
     assert resolve_date("December 1", FROZEN_TODAY, "eng") == "2027-12-01"
-    # Feb 29: resolved year from 2026-12-11 is 2027 (non-leap -> None); from 2027-03-01 is 2028 (leap -> 2028-02-29)
-    assert resolve_date("February 29", FROZEN_TODAY, "eng") is None
+    # Feb 29: rolls forward up to 4 years to the next valid leap year (2028)
+    assert resolve_date("February 29", FROZEN_TODAY, "eng") == "2028-02-29"
     assert resolve_date("February 29", date(2027, 3, 1), "eng") == "2028-02-29"
+    assert resolve_date("February 30", FROZEN_TODAY, "eng") is None
+    assert resolve_date("April 31", FROZEN_TODAY, "eng") is None
     assert resolve_date("2026-12-25", FROZEN_TODAY, "eng") == "2026-12-25"
     assert resolve_date("2026-02-30", FROZEN_TODAY, "eng") is None
 
