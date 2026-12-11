@@ -62,6 +62,7 @@ class StateUpdateResult(BaseModel):
     """Structured report of merging an extraction or update into ConversationState."""
 
     applied_slots: Dict[str, Any] = Field(default_factory=dict)
+    derived_slots: Dict[str, Any] = Field(default_factory=dict)
     preserved_slots: Dict[str, Any] = Field(default_factory=dict)
     inferred_slots: Dict[str, Any] = Field(default_factory=dict)
     confirmed_slots: Dict[str, Any] = Field(default_factory=dict)

@@ -16,7 +16,7 @@ from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set, Tuple
 import weakref
 
 from backend.config import MAX_HISTORY_MESSAGES
-from backend.dates import DEFAULT_TIMEZONE, today_for, validate_timezone
+from backend.dates import DEFAULT_TIMEZONE, spoken_date, today_for, validate_timezone
 from backend.extraction import (
     BOOKING_SLOT_SCHEMAS,
     ExtractionResult,
@@ -98,6 +98,10 @@ class ConversationState:
     turn_counter: int = 0
     summary_presented_turn: Optional[int] = None
     pending_transfer_notice: Optional[Dict[str, Any]] = None
+    last_derived_slots: Dict[str, Any] = field(default_factory=dict)
+    consecutive_offscript_turns: int = 0
+    last_user_text: str = ""
+    last_turn_had_progress: bool = False
     archived_bookings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _last_transcript_norm: str = ""
     _last_transcript_ts: float = 0.0
@@ -222,10 +226,14 @@ class ConversationState:
                     or (("check_in" in changed or "check_out" in changed) and "nights" not in changed and "check_out" not in self.derived_slots)
                 )
                 if should_derive_nights:
+                    prev_nights = self.slots.get("nights")
+                    was_derived = "nights" in self.derived_slots
                     self.slots["nights"] = diff
                     self.slot_statuses["nights"] = "inferred"
                     self.confirmed_slots.discard("nights")
                     self.derived_slots.add("nights")
+                    if prev_nights != diff or not was_derived or "check_in" in changed or "check_out" in changed:
+                        self.last_derived_slots["nights"] = diff
 
         if ci_date is not None and isinstance(nights_val, int) and nights_val > 0:
             should_derive_checkout = (
@@ -235,10 +243,13 @@ class ConversationState:
             )
             if should_derive_checkout:
                 new_co = (ci_date + timedelta(days=nights_val)).isoformat()
+                was_derived_co = "check_out" in self.derived_slots
                 self.slots["check_out"] = new_co
                 self.slot_statuses["check_out"] = "inferred"
                 self.confirmed_slots.discard("check_out")
                 self.derived_slots.add("check_out")
+                if co_str != new_co or not was_derived_co or "check_in" in changed or "nights" in changed:
+                    self.last_derived_slots["check_out"] = new_co
 
     def update_slot(
         self,
@@ -436,6 +447,10 @@ class ConversationState:
         self.turn_counter = 0
         self.summary_presented_turn = None
         self.pending_transfer_notice = None
+        self.last_derived_slots.clear()
+        self.consecutive_offscript_turns = 0
+        self.last_user_text = ""
+        self.last_turn_had_progress = False
         self.archived_bookings.clear()
         self._last_transcript_norm = ""
         self._last_transcript_ts = 0.0
@@ -446,6 +461,7 @@ class ConversationState:
         self.last_extraction = extraction
         self.language = extraction.language
         self.validation_errors = []
+        self.last_derived_slots = {}
         prior_corrections_count = len(self.correction_history)
         eff_today = today if today is not None else today_for(self)
 
@@ -588,6 +604,19 @@ class ConversationState:
             and not handled_last_q_yesno
             and not reask_last_q_slot
         )
+        self.last_turn_had_progress = bool(
+            applied_slots
+            or self.last_derived_slots
+            or handled_last_q_yesno
+            or reask_last_q_slot
+            or topic_changed
+            or extraction.booking_type
+            or extraction.slot_updates
+            or extraction.pending_date_range
+            or extraction.is_correction
+            or can_confirm_booking
+            or extraction.target_modification_slot
+        )
 
         if self.booking_type and self.is_ready_to_confirm() and can_confirm_booking:
             self.active_intent = "confirming"
@@ -598,6 +627,7 @@ class ConversationState:
 
         result = StateUpdateResult(
             applied_slots=applied_slots,
+            derived_slots=dict(self.last_derived_slots),
             preserved_slots=preserved_slots,
             inferred_slots=self.get_inferred_slots(),
             confirmed_slots=self.get_confirmed_slots(),
@@ -668,8 +698,11 @@ class ConversationState:
         mono_now = time.monotonic()
 
         if norm and norm == self._last_transcript_norm and (mono_now - self._last_transcript_ts) <= dedup_window_sec:
+            self.last_derived_slots = {}
+            self.last_turn_had_progress = False
             self.last_update_result = StateUpdateResult(
                 applied_slots={},
+                derived_slots={},
                 preserved_slots=self.get_collected_slots(),
                 inferred_slots=self.get_inferred_slots(),
                 confirmed_slots=self.get_confirmed_slots(),
@@ -681,6 +714,7 @@ class ConversationState:
 
         self._last_transcript_norm = norm
         self._last_transcript_ts = mono_now
+        self.last_user_text = raw
 
         eff_today = today if today is not None else today_for(self)
         extraction = IntentSlotExtractor.extract(raw, state=self, language=language, today=eff_today, now=now)
@@ -722,10 +756,21 @@ class ConversationState:
             "validation_errors": [e.model_dump() for e in self.validation_errors],
         }
 
-    def to_prompt_context(self) -> str:
+    def _humanize_prompt_slots(self, slot_dict: Dict[str, Any], eff_today: date) -> Dict[str, Any]:
+        date_keys = {"date", "check_in", "check_out", "return_date", "pickup_date"}
+        out: Dict[str, Any] = {}
+        for k, v in slot_dict.items():
+            if k in date_keys and isinstance(v, str):
+                out[k] = spoken_date(v, self.language, today=eff_today)
+            else:
+                out[k] = v
+        return out
+
+    def to_prompt_context(self, today: Optional[date] = None) -> str:
         """Render authoritative state summary for system prompt injection."""
-        collected = self.get_collected_slots()
-        inferred = self.get_inferred_slots()
+        eff_today = today if today is not None else today_for(self)
+        collected = self._humanize_prompt_slots(self.get_collected_slots(), eff_today)
+        inferred = self._humanize_prompt_slots(self.get_inferred_slots(), eff_today)
         confirmed = sorted(self.confirmed_slots)
         missing = self.get_missing_slots()
         conflict_msgs = [c.message for c in self.conflicts]
@@ -743,8 +788,11 @@ class ConversationState:
             lines.append(f"pending_modification_slot: {self.pending_modification_slot}")
         if self.correction_history:
             latest = self.correction_history[-1]
+            c_slot = latest["slot"]
+            old_v = spoken_date(str(latest["old_value"]), self.language, today=eff_today) if c_slot in {"date", "check_in", "check_out", "return_date", "pickup_date"} else latest["old_value"]
+            new_v = spoken_date(str(latest["new_value"]), self.language, today=eff_today) if c_slot in {"date", "check_in", "check_out", "return_date", "pickup_date"} else latest["new_value"]
             lines.append(
-                f"latest_correction: {latest['slot']} changed from '{latest['old_value']}' to '{latest['new_value']}'"
+                f"latest_correction: {c_slot} changed from '{old_v}' to '{new_v}'"
             )
         if conflict_msgs:
             lines.append(f"conflicts: {conflict_msgs}")

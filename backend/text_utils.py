@@ -207,16 +207,18 @@ def build_language_directive(detected_key: str) -> str:
     if detected_key == "hin":
         return (
             "The user spoke Hindi. You MUST respond strictly in natural, conversational Hindi "
-            "using clean Devanagari script. Keep reply strictly 1 to 2 concise sentences under 20 words. Do NOT use English."
+            "using clean Devanagari script. Keep reply strictly 1 to 2 short sentences under 35 words. "
+            "Do NOT use English words except place names."
         )
     if detected_key == "spa":
         return (
             "The user spoke Spanish. You MUST respond strictly in natural, conversational Spanish. "
-            "Keep reply strictly 1 to 2 concise sentences under 20 words. Do NOT use English."
+            "Keep reply strictly 1 to 2 short sentences under 35 words. "
+            "Do NOT use English words except place names."
         )
     return (
         "The user spoke English. You MUST respond strictly in natural, conversational English. "
-        "Keep reply strictly 1 to 2 concise sentences under 20 words."
+        "Keep reply strictly 1 to 2 short sentences under 35 words."
     )
 
 

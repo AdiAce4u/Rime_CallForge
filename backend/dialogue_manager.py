@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import date
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -32,12 +32,45 @@ DialogueActionType = Literal[
     "clarify_booking_type",
     "resolve_conflict",
     "report_validation_error",
+    "answer_then_return",
     "ask_slot",
     "confirm_booking",
     "complete_booking",
     "handle_cancellation",
     "greet_or_assist",
 ]
+
+DialogueModeType = Literal["templated", "llm_phrase", "verbatim"]
+
+_ACTION_MODE_MAP: Dict[str, DialogueModeType] = {
+    "ask_slot": "llm_phrase",
+    "answer_then_return": "llm_phrase",
+    "greet_or_assist": "llm_phrase",
+    "confirm_booking": "verbatim",
+    "complete_booking": "verbatim",
+    "report_validation_error": "verbatim",
+    "resolve_conflict": "verbatim",
+    "handle_cancellation": "verbatim",
+    "clarify_booking_type": "verbatim",
+}
+
+_DATE_SLOT_NAMES = frozenset({"date", "check_in", "check_out", "return_date", "pickup_date"})
+
+_OFFSCRIPT_QUESTION_RE = re.compile(
+    r"(?:\?|¿|\b(?:what|which|when|where|who|whom|whose|why|how|can|could|would|should|do|does|did|is|are|will|"
+    r"cheaper|better|best|compare|difference|price|prices|cost|luggage|baggage|weather|meals|wifi|"
+    r"kya|kaise|kaisa|kaisi|kaun|kaunsa|kab|kahan|kitna|kitne|sasta|sasti|"
+    r"qué|que|cuál|cual|cuáles|cuales|cómo|como|cuándo|cuando|dónde|donde|quién|quien|por\s+qué|cuánto|cuanto|"
+    r"barato|barata|mejor|precio|precios|equipaje)\b|"
+    r"(?:क्या|कैसे|कैसा|कैसी|कब|कहाँ|कहां|कौन|कौनसा|कौनसी|कितना|कितने|कितनी|सस्ता|सस्ती|बेहतर|सुझाव|किराया|सामान))",
+    re.IGNORECASE,
+)
+
+_CHITCHAT_RE = re.compile(
+    r"(?:\b(?:hello|hi|hey|good morning|good evening|thanks|thank you|how are you|who are you|namaste|dhanyavad|shukriya|"
+    r"hola|gracias|buenos\s+d[ií]as|buenas\s+tardes)\b|(?:नमस्ते|धन्यवाद|शुक्रिया|आप\s+कैसे))",
+    re.IGNORECASE,
+)
 
 # Single, localized question per mandatory (booking_type, slot, language)
 _SLOT_QUESTIONS: Dict[str, Dict[str, Dict[str, str]]] = {
@@ -192,6 +225,11 @@ class DialogueDecision(BaseModel):
     missing_mandatory_slots: List[str] = Field(default_factory=list)
     collected_slots: Dict[str, Any] = Field(default_factory=dict)
     skipped_optional_slots: List[str] = Field(default_factory=list)
+    captured: List[Tuple[str, Any]] = Field(default_factory=list)
+    derived: List[str] = Field(default_factory=list)
+    question_slot: Optional[str] = None
+    return_question: Optional[str] = None
+    mode: DialogueModeType = "templated"
     directive: str
 
     def to_prompt_context(self) -> str:
@@ -199,7 +237,9 @@ class DialogueDecision(BaseModel):
         return (
             f"[DIALOGUE MANAGER]\n"
             f"next_action: {self.action}\n"
+            f"mode: {self.mode}\n"
             f"target_slot: {self.target_slot or 'none'}\n"
+            f"question_slot: {self.question_slot or 'none'}\n"
             f"is_complete: {self.is_complete}\n"
             f"ready_to_book: {self.ready_to_book}\n"
             f"skipped_optional_slots: {self.skipped_optional_slots}\n"
@@ -213,6 +253,67 @@ class DialogueManager:
     conflict clarification, completion detection, and intent transitions.
     """
 
+    @staticmethod
+    def _build_captured_for_state(state: ConversationState) -> Tuple[List[Tuple[str, Any]], List[str]]:
+        res = getattr(state, "last_update_result", None)
+        if not res or getattr(res, "duplicate_skipped", False):
+            return [], []
+        captured: List[Tuple[str, Any]] = []
+        seen: set[str] = set()
+        for k, v in (res.applied_slots or {}).items():
+            captured.append((k, v))
+            seen.add(k)
+        derived_names: List[str] = []
+        for k, v in (getattr(res, "derived_slots", None) or {}).items():
+            derived_names.append(k)
+            if k not in seen:
+                captured.append((k, v))
+                seen.add(k)
+        return captured, derived_names
+
+    @staticmethod
+    def _is_offscript_question_or_chitchat(text: str) -> bool:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False
+        if "?" in cleaned or "¿" in cleaned:
+            return True
+        if _CHITCHAT_RE.search(cleaned):
+            return True
+        # Require explicit interrogative / off-script comparison keywords so statements like
+        # "I am not sure yet" or "let me check my calendar" remain slot re-ask attempts.
+        if _OFFSCRIPT_QUESTION_RE.search(cleaned):
+            return True
+        return False
+
+    @classmethod
+    def _humanize_slot_value(cls, slot: str, value: Any, lang: str, today: date) -> str:
+        if slot in _DATE_SLOT_NAMES and isinstance(value, str):
+            return spoken_date(value, lang, today=today)
+        if slot == "nights" and isinstance(value, int):
+            if lang == "hin":
+                return f"{value} रात" if value == 1 else f"{value} रातें"
+            if lang == "spa":
+                return f"{value} noche" if value == 1 else f"{value} noches"
+            return f"{value} night" if value == 1 else f"{value} nights"
+        if slot in ("passengers", "guests") and isinstance(value, int):
+            if slot == "passengers":
+                if lang == "hin":
+                    return f"{value} यात्री"
+                if lang == "spa":
+                    return f"{value} pasajero" if value == 1 else f"{value} pasajeros"
+                return f"{value} passenger" if value == 1 else f"{value} passengers"
+            if lang == "hin":
+                return f"{value} मेहमान"
+            if lang == "spa":
+                return f"{value} huésped" if value == 1 else f"{value} huéspedes"
+            return f"{value} guest" if value == 1 else f"{value} guests"
+        return str(value)
+
+    @classmethod
+    def _humanize_slots_map(cls, slots: Dict[str, Any], lang: str, today: date) -> Dict[str, str]:
+        return {k: cls._humanize_slot_value(k, v, lang, today) for k, v in slots.items()}
+
     @classmethod
     def decide(cls, state: ConversationState, today: Optional[date] = None) -> DialogueDecision:
         """Compute the exact next dialogue action solely from ConversationState."""
@@ -220,11 +321,14 @@ class DialogueManager:
         collected = state.get_collected_slots()
         booking_type = state.booking_type
         eff_today = today if today is not None else today_for(state)
+        captured, derived = cls._build_captured_for_state(state)
+        had_progress = bool(getattr(state, "last_turn_had_progress", False))
 
         # 1. Cancellation intent
         if state.active_intent == "canceling":
             state.last_question_slot = None
             state.last_question_value = None
+            state.consecutive_offscript_turns = 0
             question = _GENERAL_PROMPTS["handle_cancellation"][lang]
             return DialogueDecision(
                 action="handle_cancellation",
@@ -234,6 +338,9 @@ class DialogueManager:
                 is_complete=False,
                 ready_to_book=False,
                 collected_slots=collected,
+                captured=captured,
+                derived=derived,
+                mode=_ACTION_MODE_MAP["handle_cancellation"],
                 directive="Acknowledge cancellation briefly and ask how else you can help.",
             )
 
@@ -242,6 +349,7 @@ class DialogueManager:
             if err.code in _VALIDATION_PROMPTS:
                 state.last_question_slot = err.slot
                 state.last_question_value = None
+                state.consecutive_offscript_turns = 0
                 question = _VALIDATION_PROMPTS[err.code][lang]
                 state.validation_errors.clear()
                 return DialogueDecision(
@@ -255,6 +363,10 @@ class DialogueManager:
                     missing_mandatory_slots=state.get_missing_slots(),
                     collected_slots=collected,
                     skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
+                    captured=captured,
+                    derived=derived,
+                    question_slot=err.slot,
+                    mode=_ACTION_MODE_MAP["report_validation_error"],
                     directive=f"Explain the validation issue briefly and re-ask only one question: {question}",
                 )
 
@@ -278,6 +390,7 @@ class DialogueManager:
                 state.conflict_ask_counts[conflict.slot] = attempts + 1
                 state.last_question_slot = conflict.slot
                 state.last_question_value = None
+                state.consecutive_offscript_turns = 0
                 question = cls._format_conflict_question(
                     conflict.slot, conflict.existing_value, conflict.incoming_value, conflict.conflict_type, lang
                 )
@@ -292,6 +405,10 @@ class DialogueManager:
                     missing_mandatory_slots=state.get_missing_slots(),
                     collected_slots=collected,
                     skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
+                    captured=captured,
+                    derived=derived,
+                    question_slot=conflict.slot,
+                    mode=_ACTION_MODE_MAP["resolve_conflict"],
                     directive=f"Ask only one short question to resolve the conflict on '{conflict.slot}': {question}",
                 )
 
@@ -300,7 +417,9 @@ class DialogueManager:
         if booking_type and pending_mod:
             state.last_question_slot = None if pending_mod == "location" else pending_mod
             state.last_question_value = None
+            state.consecutive_offscript_turns = 0
             question = cls._format_modification_question(pending_mod, lang)
+            q_slot = None if pending_mod == "location" else pending_mod
             return DialogueDecision(
                 action="ask_slot",
                 language=lang,
@@ -312,6 +431,10 @@ class DialogueManager:
                 missing_mandatory_slots=state.get_missing_slots(),
                 collected_slots=collected,
                 skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
+                captured=captured,
+                derived=derived,
+                question_slot=q_slot,
+                mode=_ACTION_MODE_MAP["ask_slot"],
                 directive=f"The user wants to change '{pending_mod}'. Ask ONLY one question for the new value: {question}",
             )
 
@@ -319,6 +442,7 @@ class DialogueManager:
         if not booking_type:
             state.last_question_slot = None
             state.last_question_value = None
+            state.consecutive_offscript_turns = 0
             question = _GENERAL_PROMPTS["clarify_booking_type"][lang]
             action: DialogueActionType = "greet_or_assist" if state.active_intent in ("idle", "inquiry") else "clarify_booking_type"
             return DialogueDecision(
@@ -329,12 +453,16 @@ class DialogueManager:
                 is_complete=False,
                 ready_to_book=False,
                 collected_slots=collected,
+                captured=captured,
+                derived=derived,
+                mode=_ACTION_MODE_MAP[action],
                 directive=f"Ask only one question to identify whether the user wants a flight, train, hotel, or cab: {question}",
             )
 
         # 4. Determine missing mandatory slots (or re-ask rejected optional slot from last_question_slot)
         missing = state.get_missing_slots()
         skipped_optional = cls._get_skipped_optional_slots(booking_type, collected)
+        collected_h = cls._humanize_slots_map(collected, lang, eff_today)
 
         reask_slot = (
             state.last_question_slot
@@ -343,6 +471,43 @@ class DialogueManager:
         )
         if missing or reask_slot:
             next_slot = missing[0] if missing else reask_slot  # type: ignore[assignment]
+
+            # 4A-bis (2A): answer_then_return BEFORE ask_slot (max 2 consecutive turns)
+            if (
+                not had_progress
+                and not getattr(state, "skip_reask_increment", False)
+                and getattr(state, "consecutive_offscript_turns", 0) < 2
+                and cls._is_offscript_question_or_chitchat(getattr(state, "last_user_text", ""))
+            ):
+                state.consecutive_offscript_turns = getattr(state, "consecutive_offscript_turns", 0) + 1
+                return_q = cls.get_slot_question(booking_type, next_slot, lang)
+                state.last_question_slot = next_slot
+                state.last_question_value = None
+                return DialogueDecision(
+                    action="answer_then_return",
+                    language=lang,
+                    booking_type=booking_type,  # type: ignore[arg-type]
+                    target_slot=next_slot,
+                    question=return_q,
+                    is_complete=False,
+                    ready_to_book=False,
+                    missing_mandatory_slots=missing,
+                    collected_slots=collected,
+                    skipped_optional_slots=skipped_optional,
+                    captured=captured,
+                    derived=derived,
+                    question_slot=next_slot,
+                    return_question=return_q,
+                    mode=_ACTION_MODE_MAP["answer_then_return"],
+                    directive=(
+                        f"Answer the user's off-script question in one concise sentence without inventing prices or availability, "
+                        f"then ask ONLY for '{next_slot}': {return_q}"
+                    ),
+                )
+
+            if had_progress:
+                state.consecutive_offscript_turns = 0
+
             skip_inc = bool(getattr(state, "skip_reask_increment", False))
             state.skip_reask_increment = False
             if skip_inc:
@@ -400,6 +565,9 @@ class DialogueManager:
                     missing_mandatory_slots=missing,
                     collected_slots=collected,
                     skipped_optional_slots=skipped_optional,
+                    captured=captured,
+                    derived=derived,
+                    mode=_ACTION_MODE_MAP["greet_or_assist"],
                     directive=f"Do not repeat the slot question again. Offer the form or starting over: {fallback_q}",
                 )
 
@@ -417,6 +585,10 @@ class DialogueManager:
                 missing_mandatory_slots=missing,
                 collected_slots=collected,
                 skipped_optional_slots=skipped_optional,
+                captured=captured,
+                derived=derived,
+                question_slot=next_slot,
+                mode=_ACTION_MODE_MAP["ask_slot"],
                 directive=(
                     f"Do NOT ask for already collected slots {list(collected.keys())} or optional slots {skipped_optional}. "
                     f"Ask ONLY one question for '{next_slot}': {full_q}"
@@ -426,6 +598,7 @@ class DialogueManager:
         # 5. All mandatory slots collected and no conflicts -> booking information is complete!
         state.last_question_slot = None
         state.last_question_value = None
+        state.consecutive_offscript_turns = 0
         if state.active_intent == "confirming":
             question = f"{transfer_prefix}{conflict_kept_prefix}{cls._format_complete_message(booking_type, collected, lang, today=eff_today)}"
             return DialogueDecision(
@@ -438,8 +611,11 @@ class DialogueManager:
                 missing_mandatory_slots=[],
                 collected_slots=collected,
                 skipped_optional_slots=skipped_optional,
+                captured=captured,
+                derived=derived,
+                mode=_ACTION_MODE_MAP["complete_booking"],
                 directive=(
-                    f"All mandatory {booking_type} details are recorded ({collected}). "
+                    f"All mandatory {booking_type} details are recorded ({collected_h}). "
                     f"State clearly that details are ready without inventing confirmation numbers, prices, "
                     f"or claiming the booking succeeded: {question}"
                 ),
@@ -457,8 +633,11 @@ class DialogueManager:
             missing_mandatory_slots=[],
             collected_slots=collected,
             skipped_optional_slots=skipped_optional,
+            captured=captured,
+            derived=derived,
+            mode=_ACTION_MODE_MAP["confirm_booking"],
             directive=(
-                f"All mandatory {booking_type} details are collected ({collected}). "
+                f"All mandatory {booking_type} details are collected ({collected_h}). "
                 f"Ask ONLY one concise confirmation question: {question}"
             ),
         )
@@ -703,43 +882,77 @@ def build_response_messages(
     decision: DialogueDecision,
     system_prompt: str,
     language_directive: str,
-    max_history_messages: int = 6,
+    max_history_messages: int = 10,
+    today: Optional[date] = None,
 ) -> List[Dict[str, str]]:
     """
     Assemble LLM chat messages combining system prompt, structured ConversationState,
-    DialogueManager decision, anti-repetition & grounding rules, recent history,
-    and the latest user utterance.
+    DialogueManager decision, humanized KNOWN SLOTS / JUST_CAPTURED / QUESTION blocks,
+    conversational style instructions, recent history, and the latest user utterance.
     """
     recent_history = session.history[-max_history_messages:] if max_history_messages > 0 else []
     already_greeted = len(session.history) > 0
+    eff_today = today if today is not None else today_for(session.state)
+    lang = decision.language if decision.language in ("eng", "hin", "spa") else session.state.language
+
+    known_human = DialogueManager._humanize_slots_map(decision.collected_slots, lang, eff_today)
+    captured_items = [
+        f"{slot}={DialogueManager._humanize_slot_value(slot, val, lang, eff_today)}"
+        + (" (derived)" if slot in decision.derived else "")
+        for slot, val in decision.captured
+    ]
     collected_keys = list(decision.collected_slots.keys())
 
+    is_repeat = bool(getattr(session.state, "skip_reask_increment", False)) or (
+        session.state.ask_counts.get(decision.question_slot or "", 0) > 1 and not decision.captured
+    )
+
+    blocks: List[str] = [
+        "[KNOWN SLOTS]",
+        ", ".join(f"{k}: {v}" for k, v in known_human.items()) if known_human else "none",
+        "",
+        "[JUST_CAPTURED]",
+        f"slots: {', '.join(captured_items) if captured_items else 'none'}",
+        f"is_repeat_turn: {is_repeat}",
+        "",
+        "[QUESTION]",
+        f"QUESTION_SLOT: {decision.question_slot or 'none'}",
+        f"QUESTION: {decision.question or ''}",
+    ]
+    if decision.return_question:
+        blocks.extend(["", "[RETURN_QUESTION]", decision.return_question])
+
     rules: List[str] = [
-        "[RESPONSE GUIDELINES]",
-        f"- Latest user utterance to address: {user_text}",
-        f"- Language: {language_directive}",
-        "- Speak in 1 to 2 natural, concise, voice-friendly sentences (under 25 words). No emojis or markdown.",
-        "- Never invent flight/train/cab numbers, hotel names, availability, prices, or confirmation IDs.",
-        "- Never claim a booking has succeeded unless a live booking confirmation occurred.",
+        "",
+        "[RESPONSE STYLE]",
+        "You are Saarthi, a warm, quick travel concierge speaking aloud.",
+        "Reply = (1) a brief natural acknowledgement using the user's own details from JUST_CAPTURED, skipped if nothing was captured or the turn is a repeat; (2) exactly ONE question about QUESTION_SLOT, using the provided QUESTION text as its meaning.",
+        "Max 2 short sentences, about 30 words. Vary phrasing from your previous replies. No lists, markdown, emojis.",
+        "If the user asked something off-script, answer it in one sentence first (only from general knowledge or the state; if unsure say you can't check live prices or availability yet), then ask QUESTION.",
+        "NEVER ask for anything listed under KNOWN SLOTS. Do NOT re-ask already collected fields.",
+        "Never invent prices, availability, flight/train/cab numbers, hotel names, confirmation IDs. Never claim a booking has succeeded.",
+        f"Language requirement: {language_directive}",
+        "Reply in the user's language and script; no English words inside Hindi/Spanish replies except place names.",
     ]
     if session.state.last_update_result and session.state.last_update_result.corrections:
         for corr in session.state.last_update_result.corrections:
+            c_slot = corr["slot"]
+            old_v = DialogueManager._humanize_slot_value(c_slot, corr["old_value"], lang, eff_today)
+            new_v = DialogueManager._humanize_slot_value(c_slot, corr["new_value"], lang, eff_today)
             rules.append(
-                f"- Location/detail updated: '{corr['slot']}' changed from '{corr['old_value']}' to '{corr['new_value']}'. "
-                f"Use ONLY '{corr['new_value']}' and do NOT mention '{corr['old_value']}' as active."
+                f"- Location/detail updated: '{c_slot}' changed from '{old_v}' to '{new_v}'. "
+                f"Use ONLY '{new_v}' and do NOT mention '{old_v}' as active."
             )
     if already_greeted:
         rules.append("- Do NOT greet again (no hello, hi, namaste, or hola) and do NOT repeat questions already answered.")
     if collected_keys:
-        rules.append(f"- Do NOT re-ask already collected fields: {collected_keys}.")
-    if decision.question:
-        rules.append(f"- Ask/deliver the Dialogue Manager prompt naturally: \"{decision.question}\"")
+        rules.append(f"- Do NOT ask about these collected fields: {collected_keys}.")
 
     full_system = (
         f"{system_prompt}\n\n"
-        f"{session.state.to_prompt_context()}\n\n"
+        f"{session.state.to_prompt_context(today=eff_today)}\n\n"
         f"{decision.to_prompt_context()}\n\n"
-        + "\n".join(rules)
+        + "\n".join(blocks + rules)
     )
 
     return [

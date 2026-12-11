@@ -86,7 +86,8 @@ _CORRECTION_CUES = (
 )
 
 _CANCEL_CUES = (
-    "cancel booking", "cancel the booking", "cancel my", "never mind", "nevermind",
+    "cancel booking", "cancel the booking", "cancel my", "cancel everything",
+    "cancel it", "cancel all", "cancel this", "never mind", "nevermind",
     "forget it", "stop booking", "रद्द", "कैंसल", "cancelar", "anular",
 )
 
@@ -467,6 +468,13 @@ class IntentSlotExtractor:
 
         # 1. Detect booking type (prefer explicit utterance keyword, else preserve active state)
         explicit_type = cls._detect_booking_type(lower)
+        if (
+            explicit_type
+            and state is not None
+            and state.booking_type is not None
+            and cls._is_mode_inquiry_question(lower, words)
+        ):
+            explicit_type = None
         active_type = explicit_type or (state.booking_type if state else None)
 
         # 2. Detect intent signals (canceling, correction, confirmation, negative, inquiry)
@@ -588,6 +596,25 @@ class IntentSlotExtractor:
         if lang in ("spa", "es"):
             return "spa"
         return "eng"
+
+    @staticmethod
+    def _is_mode_inquiry_question(lower_text: str, words: set[str]) -> bool:
+        """
+        Return True when an utterance mentioning travel modes during an active booking is a
+        comparative/general question (e.g. 'which is cheaper, train or flight?') rather than
+        a booking/switch request.
+        """
+        if words & (_BOOKING_VERBS | {"switch", "actually", "instead", "change", "modify", "update", "cambiar", "बदल", "बदलो"}):
+            return False
+        return bool(
+            "?" in lower_text
+            or "¿" in lower_text
+            or words & {
+                "cheaper", "cheapest", "better", "best", "faster", "fastest", "cost", "price",
+                "prices", "compare", "difference", "which", "what", "how",
+                "क्या", "सस्ता", "सस्ती", "बेहतर", "qué", "cuál", "cual", "barato", "barata", "mejor", "precio",
+            }
+        )
 
     @staticmethod
     def _detect_booking_type(lower_text: str) -> Optional[BookingType]:
