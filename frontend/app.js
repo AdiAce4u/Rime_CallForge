@@ -119,6 +119,27 @@ function setupVoiceSelector() {
   updateLanguagePill(state.selectedVoice);
 }
 
+function getOrCreateSessionId() {
+  try {
+    const existing = sessionStorage.getItem("saarthi_sid");
+    if (existing && /^[0-9a-f]{32}$/i.test(existing)) {
+      return existing.toLowerCase();
+    }
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    sessionStorage.setItem("saarthi_sid", hex);
+    return hex;
+  } catch (e) {
+    if (!state._fallbackSid) {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      state._fallbackSid = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    return state._fallbackSid;
+  }
+}
+
 function getClientTimezone() {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
@@ -580,7 +601,10 @@ async function startContinuousMic() {
     }
 
     const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const params = new URLSearchParams({ voice: state.selectedVoice });
+    const params = new URLSearchParams({
+      voice: state.selectedVoice,
+      sid: getOrCreateSessionId(),
+    });
     if (useWorklet) {
       params.set("encoding", "linear16");
       params.set("sample_rate", "16000");
@@ -975,7 +999,7 @@ async function sendConciergeMessage(rawText) {
         text: text,
         voice: state.selectedVoice,
         language: state.selectedLanguage,
-        session_id: "default_session",
+        session_id: getOrCreateSessionId(),
       }),
     });
 

@@ -82,9 +82,10 @@ from backend.text_utils import (
     resolve_voice_profile,
 )
 
-# Isolated per-session state & history registry for REST endpoints
-session_manager = SessionManager()
+# Isolated per-session state & history registry for REST & WS endpoints
+session_manager = SessionManager(ttl_seconds=1800.0, max_sessions=500)
 http_session_histories = session_manager._sessions
+_active_ws_conns: Dict[str, Dict[str, Any]] = {}
 
 
 # -----------------------------------------------------------------------------
@@ -96,9 +97,24 @@ async def lifespan(_app: FastAPI):
         await prewarm_connection_pools()
     else:
         logger.info("Serverless environment detected: skipping TCP prewarm.")
+
+    async def _session_sweeper_loop() -> None:
+        try:
+            while True:
+                await asyncio.sleep(60.0)
+                session_manager.sweep_expired()
+        except asyncio.CancelledError:
+            pass
+
+    sweeper_task = asyncio.create_task(_session_sweeper_loop())
     try:
         yield
     finally:
+        sweeper_task.cancel()
+        try:
+            await sweeper_task
+        except asyncio.CancelledError:
+            pass
         await close_connection_pools()
 
 
@@ -119,7 +135,7 @@ class ChatRequest(BaseModel):
     text: str
     voice: Optional[str] = "astra"
     language: Optional[str] = "en"
-    session_id: Optional[str] = "default_session"
+    session_id: Optional[str] = None
 
 
 class SynthesizeRequest(BaseModel):
@@ -413,9 +429,18 @@ async def voice_websocket_endpoint(websocket: WebSocket):
     """
     Bidirectional voice WebSocket endpoint:
       - Receives binary PCM16/WebM audio frames -> proxies to Deepgram Nova-3 live WS.
-      - Receives JSON control messages (`text_input`, `config`, `playback_state`, `barge_in`, `clear_history`).
-      - Emits `transcript`, `barge_in`, `audio_chunk`, `turn_complete`, and `error` JSON events.
+      - Receives JSON control messages (`text_input`, `config`, `playback_state`, `barge_in`, `clear_history`, `slot_edit`, `form_confirm`, `form_cancel`, `form_sync`).
+      - Emits `transcript`, `barge_in`, `audio_chunk`, `turn_complete`, `form_state`, `form_preview`, `form_error`, `form_clear`, and `error` JSON events.
     """
+    if "sid" in websocket.query_params:
+        raw_sid = websocket.query_params.get("sid")
+        if not SessionManager.is_valid_sid(raw_sid):
+            await websocket.close(code=4001, reason="Invalid sid")
+            return
+        ws_sid = raw_sid.strip().lower()
+    else:
+        ws_sid = uuid.uuid4().hex
+
     await websocket.accept()
 
     preferred_voice: str = websocket.query_params.get("voice") or RIME_DEFAULT_VOICE
@@ -423,7 +448,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
     sample_rate = websocket.query_params.get("sample_rate")
     channels = websocket.query_params.get("channels")
 
-    ws_session = Session(session_id=f"ws_{uuid.uuid4().hex[:12]}")
+    ws_session = session_manager.get_or_create(ws_sid)
+    conn_token = uuid.uuid4().hex
     ws_send_lock = asyncio.Lock()
     client_closed = False
 
@@ -481,6 +507,36 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 pass
             except Exception:
                 pass
+
+    async def _cancel_active_reply_for_replace() -> None:
+        nonlocal active_turn_task
+        await cancel_task(active_turn_task)
+        active_turn_task = None
+
+    async def _close_replaced() -> None:
+        nonlocal client_closed
+        client_closed = True
+        try:
+            await websocket.close(code=4000, reason="replaced")
+        except Exception:
+            pass
+
+    prev_conn = _active_ws_conns.get(ws_sid)
+    if prev_conn is not None:
+        try:
+            await prev_conn["cancel_reply"]()
+        except Exception:
+            pass
+        try:
+            await prev_conn["close_replaced"]()
+        except Exception:
+            pass
+
+    _active_ws_conns[ws_sid] = {
+        "token": conn_token,
+        "cancel_reply": _cancel_active_reply_for_replace,
+        "close_replaced": _close_replaced,
+    }
 
     async def trigger_barge_in() -> None:
         nonlocal active_turn_task, active_turn_seq, client_agent_playing, barge_in_sent, active_agent_text
@@ -716,6 +772,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         if is_busy and not barge_in_sent:
             await trigger_barge_in()
         barge_in_sent = False
+        ws_session.touch()
         had_booking_before = ws_session.state.booking_type is not None
         # Commit state synchronously under session async lock BEFORE creating the reply task
         detected_key, profile, decision, llm_messages = await asyncio.shield(
@@ -888,6 +945,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                         continue
 
                     msg_type = payload.get("type")
+                    ws_session.touch()
                     if msg_type in ("text_input", "text"):
                         user_text = (payload.get("text") or "").strip()
                         if payload.get("voice"):
@@ -1221,6 +1279,9 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         pass
     finally:
         client_closed = True
+        cur_conn = _active_ws_conns.get(ws_sid)
+        if cur_conn is not None and cur_conn.get("token") == conn_token:
+            _active_ws_conns.pop(ws_sid, None)
         for task in tasks:
             await cancel_task(task)
         await cancel_task(pending_commit_task)
@@ -1252,6 +1313,8 @@ async def handle_concierge_chat(req: ChatRequest):
     user_text = req.text.strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Empty text")
+    if not req.session_id or not req.session_id.strip():
+        raise HTTPException(status_code=400, detail="Missing session_id")
 
     session = session_manager.get_session(req.session_id)
     detected_key, profile, _decision, agent_reply, llm_ms, llm_ttft_ms, tel_details = await _generate_rest_reply(
@@ -1303,9 +1366,11 @@ async def handle_concierge_chat(req: ChatRequest):
 async def handle_audio_turn(
     audio: UploadFile = File(...),
     voice: Optional[str] = Form("astra"),
-    session_id: Optional[str] = Form("default_session"),
+    session_id: Optional[str] = Form(None),
 ):
     turn_start = time.perf_counter()
+    if not session_id or not session_id.strip():
+        raise HTTPException(status_code=400, detail="Missing session_id")
     audio_bytes = await audio.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Empty audio")

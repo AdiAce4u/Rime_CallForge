@@ -854,6 +854,10 @@ class Session:
     _async_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = field(
         default_factory=weakref.WeakKeyDictionary, init=False, repr=False, compare=False
     )
+    last_activity_ts: float = field(default_factory=time.time)
+
+    def touch(self, now: Optional[float] = None) -> None:
+        self.last_activity_ts = now if now is not None else time.time()
 
     def __post_init__(self) -> None:
         self.tz = validate_timezone(self.tz)
@@ -891,19 +895,72 @@ class Session:
         with self._sync_lock:
             self.history.clear()
             self.state.reset()
+            self.touch()
+
+
+_SID_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 
 class SessionManager:
-    """Registry isolating Session objects by session_id."""
+    """Registry isolating Session objects by session_id with TTL expiry and LRU eviction."""
 
-    def __init__(self) -> None:
+    def __init__(self, ttl_seconds: float = 1800.0, max_sessions: int = 500) -> None:
         self._sessions: Dict[str, Session] = {}
+        self.ttl_seconds = ttl_seconds
+        self.max_sessions = max_sessions
 
-    def get_session(self, session_id: Optional[str] = None) -> Session:
-        key = (session_id or "default_session").strip() or "default_session"
-        if key not in self._sessions:
-            self._sessions[key] = Session(session_id=key)
-        return self._sessions[key]
+    @staticmethod
+    def is_valid_sid(sid: Optional[str]) -> bool:
+        return bool(sid and isinstance(sid, str) and _SID_HEX_RE.fullmatch(sid.strip()))
+
+    def sweep_expired(self, now: Optional[float] = None) -> int:
+        cur = now if now is not None else time.time()
+        expired = [
+            key
+            for key, sess in list(self._sessions.items())
+            if (cur - sess.last_activity_ts) > self.ttl_seconds
+        ]
+        for key in expired:
+            self._sessions.pop(key, None)
+        return len(expired)
+
+    def _evict_oldest_if_full(self) -> None:
+        while len(self._sessions) >= self.max_sessions and self._sessions:
+            oldest_key = min(self._sessions, key=lambda k: self._sessions[k].last_activity_ts)
+            self._sessions.pop(oldest_key, None)
+
+    def get_or_create(self, sid: str, now: Optional[float] = None) -> Session:
+        """Validate 32-hex sid, expire stale sessions, evict oldest if full, and return or create Session."""
+        if not self.is_valid_sid(sid):
+            raise ValueError(f"Invalid session id format: {sid!r}")
+        cur = now if now is not None else time.time()
+        norm_sid = sid.strip().lower()
+        self.sweep_expired(now=cur)
+        if norm_sid in self._sessions:
+            sess = self._sessions[norm_sid]
+            sess.touch(now=cur)
+            return sess
+        self._evict_oldest_if_full()
+        sess = Session(session_id=norm_sid)
+        sess.touch(now=cur)
+        self._sessions[norm_sid] = sess
+        return sess
+
+    def get_session(self, session_id: str, now: Optional[float] = None) -> Session:
+        if not session_id or not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id is required")
+        cur = now if now is not None else time.time()
+        key = session_id.strip()
+        self.sweep_expired(now=cur)
+        if key in self._sessions:
+            sess = self._sessions[key]
+            sess.touch(now=cur)
+            return sess
+        self._evict_oldest_if_full()
+        sess = Session(session_id=key)
+        sess.touch(now=cur)
+        self._sessions[key] = sess
+        return sess
 
     def delete_session(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
