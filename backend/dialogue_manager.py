@@ -259,6 +259,7 @@ class DialogueManager:
                 )
 
         # 2.5 Unresolved conflicts take priority (with 2-attempt deadlock exit)
+        transfer_prefix = cls._consume_transfer_notice(state, lang)
         conflict_kept_prefix = ""
         if state.conflicts:
             conflict = state.conflicts[0]
@@ -399,7 +400,7 @@ class DialogueManager:
 
             state.last_question_slot = next_slot
             state.last_question_value = None
-            full_q = f"{conflict_kept_prefix}{question}"
+            full_q = f"{transfer_prefix}{conflict_kept_prefix}{question}"
             return DialogueDecision(
                 action="ask_slot",
                 language=lang,
@@ -421,7 +422,7 @@ class DialogueManager:
         state.last_question_slot = None
         state.last_question_value = None
         if state.active_intent == "confirming":
-            question = f"{conflict_kept_prefix}{cls._format_complete_message(booking_type, collected, lang, today=eff_today)}"
+            question = f"{transfer_prefix}{conflict_kept_prefix}{cls._format_complete_message(booking_type, collected, lang, today=eff_today)}"
             return DialogueDecision(
                 action="complete_booking",
                 language=lang,
@@ -439,7 +440,7 @@ class DialogueManager:
                 ),
             )
 
-        question = f"{conflict_kept_prefix}{cls._format_confirmation_question(booking_type, collected, lang, today=eff_today)}"
+        question = f"{transfer_prefix}{conflict_kept_prefix}{cls._format_confirmation_question(booking_type, collected, lang, today=eff_today)}"
         return DialogueDecision(
             action="confirm_booking",
             language=lang,
@@ -455,6 +456,33 @@ class DialogueManager:
                 f"Ask ONLY one concise confirmation question: {question}"
             ),
         )
+
+    @staticmethod
+    def _consume_transfer_notice(state: ConversationState, lang: str) -> str:
+        notice = getattr(state, "pending_transfer_notice", None)
+        if not notice:
+            return ""
+        state.pending_transfer_notice = None
+        slots = notice.get("slots") or {}
+        if not slots:
+            return ""
+
+        if "pickup" in slots and "dropoff" in slots:
+            summary = f"{slots['pickup']} to {slots['dropoff']}" if lang == "eng" else (
+                f"{slots['pickup']} से {slots['dropoff']}" if lang == "hin" else f"{slots['pickup']} a {slots['dropoff']}"
+            )
+        elif "origin" in slots and "destination" in slots:
+            summary = f"{slots['origin']} to {slots['destination']}" if lang == "eng" else (
+                f"{slots['origin']} से {slots['destination']}" if lang == "hin" else f"{slots['origin']} a {slots['destination']}"
+            )
+        else:
+            summary = ", ".join(str(v) for v in slots.values())
+
+        if lang == "hin":
+            return f"मैंने {summary} की जानकारी आगे जोड़ दी है। "
+        if lang == "spa":
+            return f"He mantenido {summary}. "
+        return f"I've carried over {summary}. "
 
     @staticmethod
     def get_slot_question(booking_type: str, slot: str, language: str = "eng") -> str:
@@ -589,18 +617,21 @@ class DialogueManager:
         # cab
         pickup = collected.get("pickup", "")
         dropoff = collected.get("dropoff", "")
+        pdate_sp = _fmt_date(collected.get("pickup_date")) if collected.get("pickup_date") else ""
         time_sp = _fmt_date(collected.get("pickup_time"))
         veh = collected.get("vehicle_type")
         pax = collected.get("passengers")
         if lang == "hin":
             veh_part = f", {veh}" if veh else ""
             pax_part = f", {pax} यात्री" if pax else ""
-            return f"{pickup} से {dropoff} के लिए {time_sp} की कैब{veh_part}{pax_part}"
+            when_part = f"{pdate_sp} को {time_sp}" if pdate_sp else time_sp
+            return f"{pickup} से {dropoff} के लिए {when_part} की कैब{veh_part}{pax_part}"
         if lang == "spa":
             veh_part = f", {veh}" if veh else ""
             pax_part = f", para {pax} {'pasajero' if pax == 1 else 'pasajeros'}" if pax else ""
             time_phrase = time_sp if time_sp in ("ahora", "hoy", "mañana") or time_sp.startswith(("hoy", "mañana")) else f"a las {time_sp}"
-            return f"Taxi de {pickup} a {dropoff} {time_phrase}{veh_part}{pax_part}"
+            when_part = f"el {pdate_sp} {time_phrase}" if pdate_sp else time_phrase
+            return f"Taxi de {pickup} a {dropoff} {when_part}{veh_part}{pax_part}"
         veh_part = f", {veh}" if veh else ""
         pax_part = f", for {pax} {'person' if pax == 1 else 'people'}" if pax else ""
         time_phrase = (
@@ -608,7 +639,12 @@ class DialogueManager:
             if time_sp in ("now", "immediately") or time_sp.startswith(("today", "tomorrow"))
             else f" at {time_sp}"
         )
-        return f"Cab from {pickup} to {dropoff}{time_phrase}{veh_part}{pax_part}"
+        date_phrase = (
+            (f" {pdate_sp}" if pdate_sp.startswith(("today", "tomorrow")) else f" on {pdate_sp}")
+            if pdate_sp
+            else ""
+        )
+        return f"Cab from {pickup} to {dropoff}{date_phrase}{time_phrase}{veh_part}{pax_part}"
 
     @classmethod
     def _format_confirmation_question(

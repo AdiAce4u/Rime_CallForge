@@ -107,12 +107,12 @@ def test_3_switching_between_booking_intents_preserves_state():
     st.process_user_utterance("2 nights")
     assert DialogueManager.decide(st).is_complete is True
 
-    # Switch to cab -> carries Mumbai -> dropoff, tomorrow ISO -> pickup_time
+    # Switch to cab -> hotel->cab carries city->pickup only (NO date transfer)
     assert st.slots["check_in"] == tomorrow_iso
     st.process_user_utterance("Book a cab instead")
     assert st.booking_type == "cab"
-    assert st.slots["dropoff"] == "Mumbai"
-    assert st.slots["pickup_time"] == tomorrow_iso
+    assert st.slots["pickup"] == "Mumbai"
+    assert "pickup_time" not in st.slots
 
     # Switch back to flight -> restores archived origin=Delhi
     st.process_user_utterance("Switch back to flight")

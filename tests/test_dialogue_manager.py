@@ -77,7 +77,7 @@ def test_dialogue_manager_single_question_progression_all_booking_types():
     dc = DialogueManager.decide(cb)
     assert dc.booking_type == "cab"
     assert dc.target_slot == "dropoff"
-    assert set(dc.skipped_optional_slots) == {"vehicle_type", "passengers"}
+    assert set(dc.skipped_optional_slots) == {"pickup_date", "vehicle_type", "passengers"}
 
 
 def test_dialogue_manager_intent_change_preserves_relevant_and_archived_state():

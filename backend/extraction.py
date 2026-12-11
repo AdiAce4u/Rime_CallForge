@@ -8,9 +8,10 @@ strict protection against overwriting slots with null or unverified values.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -22,6 +23,7 @@ from backend.dates import (
     resolve_date_range,
     resolve_ordinal_with_anchor,
     today_for,
+    validate_timezone,
 )
 from backend.text_utils import detect_language_from_text
 
@@ -66,7 +68,7 @@ BOOKING_SLOT_SCHEMAS: Dict[BookingType, Dict[str, List[str]]] = {
     },
     "cab": {
         "required": ["pickup", "dropoff", "pickup_time"],
-        "optional": ["vehicle_type", "passengers"],
+        "optional": ["pickup_date", "vehicle_type", "passengers"],
     },
 }
 
@@ -371,6 +373,65 @@ def _parse_int_token(token: str, min_val: int = 1, max_val: int = 99) -> Optiona
     return None
 
 
+def _parse_24h_time(raw: str, lower: str) -> Optional[str]:
+    """Parse EN/HI/ES clock times into 24-hour 'HH:MM' format."""
+    norm_raw = normalize_digits(raw)
+    norm_lower = norm_raw.lower()
+
+    m_ampm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", norm_lower)
+    if m_ampm:
+        hour = int(m_ampm.group(1))
+        minute = int(m_ampm.group(2) or 0)
+        ampm = m_ampm.group(3)
+        if 1 <= hour <= 12 and 0 <= minute <= 59:
+            if ampm == "pm" and hour != 12:
+                hour += 12
+            elif ampm == "am" and hour == 12:
+                hour = 0
+            return f"{hour:02d}:{minute:02d}"
+
+    m_24 = re.search(r"\b(\d{1,2}):(\d{2})\b", norm_lower)
+    if m_24:
+        hour = int(m_24.group(1))
+        minute = int(m_24.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return f"{hour:02d}:{minute:02d}"
+
+    m_es = re.search(
+        r"\ba\s+las\s+(\d{1,2})(?::(\d{2}))?(?:\s+de\s+la\s+(mañana|manana|tarde|noche|madrugada))?\b",
+        norm_lower,
+    )
+    if m_es:
+        hour = int(m_es.group(1))
+        minute = int(m_es.group(2) or 0)
+        period = m_es.group(3) or ""
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            if period in ("tarde", "noche") and 1 <= hour <= 11:
+                hour += 12
+            elif not period and 1 <= hour <= 7:
+                hour += 12
+            return f"{hour:02d}:{minute:02d}"
+
+    m_hi = re.search(
+        r"(?:(सुबह|शाम|दोपहर|रात|subah|shaam|sham|dopahar|raat)\s+)?(\d{1,2})(?::(\d{2}))?\s*(?:बजे|baje)",
+        norm_lower,
+    )
+    if m_hi:
+        period = m_hi.group(1) or ""
+        hour = int(m_hi.group(2))
+        minute = int(m_hi.group(3) or 0)
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            if period in ("शाम", "रात", "shaam", "sham", "raat") and 1 <= hour <= 11:
+                hour += 12
+            elif period in ("दोपहर", "dopahar") and 1 <= hour <= 4:
+                hour += 12
+            elif not period and 1 <= hour <= 7:
+                hour += 12
+            return f"{hour:02d}:{minute:02d}"
+
+    return None
+
+
 class IntentSlotExtractor:
     """Zero-LLM multilingual intent & slot extractor for English, Hindi, and Spanish."""
 
@@ -381,6 +442,7 @@ class IntentSlotExtractor:
         state: Optional["ConversationState"] = None,
         language: Optional[str] = None,
         today: Optional[date] = None,
+        now: Optional[datetime] = None,
     ) -> ExtractionResult:
         """Extract and validate intent, language, booking type, slots, and corrections."""
         raw = (text or "").strip()
@@ -418,6 +480,7 @@ class IntentSlotExtractor:
             is_confirmation=is_confirmation,
             is_canceling=is_canceling,
             today=eff_today,
+            now=now,
             range_meta=range_meta,
         )
 
@@ -528,6 +591,7 @@ class IntentSlotExtractor:
         is_confirmation: bool,
         is_canceling: bool,
         today: Optional[date] = None,
+        now: Optional[datetime] = None,
         range_meta: Optional[Dict[str, Any]] = None,
     ) -> List[ExtractedSlotUpdate]:
         if is_canceling:
@@ -841,28 +905,28 @@ class IntentSlotExtractor:
                     target_date_slot = pending_slot
 
             if target_date_slot == "pickup_time":
-                m_time = re.search(
-                    r"\b(?:at\s+|a\s+las\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)|a\s+las\s+\d{1,2}(?::\d{2})?)\b",
-                    lower,
-                )
-                m_hi_time = re.search(r"(\d{1,2}(?::\d{2})?\s*बजे)", raw)
-                m_iso_date = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", lower)
-                m_rel_time = re.search(
-                    r"(?:^|\b|\s)(today|tomorrow|tonight|now|immediately|"
-                    r"mañana|hoy|ahora|परसों|कल|आज|अभी|तुरंत|kal|aaj|parso)(?:\b|\s|$)",
-                    lower,
-                )
-                time_parts: List[str] = []
-                if m_iso_date:
-                    time_parts.append(m_iso_date.group(1))
-                elif m_rel_time:
-                    time_parts.append(m_rel_time.group(1).strip())
-                if m_time:
-                    time_parts.append(m_time.group(1).strip())
-                elif m_hi_time:
-                    time_parts.append(m_hi_time.group(1).strip())
-                if time_parts:
-                    _add(target_date_slot, " ".join(time_parts), 0.92, corr=is_correction)
+                parsed_24h = _parse_24h_time(raw, lower)
+                iso_pdate = resolve_date(raw, today=eff_today, lang=lang)
+                if parsed_24h:
+                    _add("pickup_time", parsed_24h, 0.94, corr=is_correction)
+                    if iso_pdate:
+                        _add("pickup_date", iso_pdate, 0.92, corr=is_correction)
+                    else:
+                        tz_name = validate_timezone(getattr(state, "tz", None) if state else None)
+                        eff_now = now if now is not None else datetime.now(ZoneInfo(tz_name))
+                        hh, mm = (int(p) for p in parsed_24h.split(":"))
+                        implied_date = (
+                            eff_today + timedelta(days=1)
+                            if (hh, mm) <= (eff_now.hour, eff_now.minute)
+                            else eff_today
+                        )
+                        _add("pickup_date", implied_date.isoformat(), 0.9, corr=is_correction)
+                elif iso_pdate:
+                    _add("pickup_date", iso_pdate, 0.92, corr=is_correction)
+                else:
+                    m_rel_now = re.search(r"(?:^|\b|\s)(now|immediately|ahora|अभी|तुरंत)(?:\b|\s|$)", lower)
+                    if m_rel_now:
+                        _add("pickup_time", m_rel_now.group(1).strip(), 0.92, corr=is_correction)
             else:
                 iso_date = resolve_date(raw, today=eff_today, lang=lang)
                 if iso_date is None and (

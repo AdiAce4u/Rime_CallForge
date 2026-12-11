@@ -116,7 +116,7 @@ def test_extraction_normalizes_dates_to_iso_and_keeps_cab_pickup_time():
         "Book a cab to Delhi Airport at 6 pm",
         today=FROZEN_TODAY,
     )
-    assert cab_state.slots["pickup_time"] == "6 pm"
+    assert cab_state.slots["pickup_time"] == "18:00"
 
 
 def test_ws_config_timezone_validation_and_fallback(monkeypatch):

@@ -35,7 +35,7 @@ _ALLOWED_CLASSES: Dict[str, frozenset[str]] = {
 }
 
 _LOCATION_SLOTS = frozenset({"origin", "destination", "city", "pickup", "dropoff"})
-_DATE_SLOTS = frozenset({"date", "check_in", "return_date", "check_out", "pickup_time"})
+_DATE_SLOTS = frozenset({"date", "check_in", "return_date", "check_out", "pickup_date", "pickup_time"})
 _PAX_SLOTS = frozenset({"passengers", "guests"})
 
 

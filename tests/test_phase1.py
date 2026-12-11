@@ -488,3 +488,62 @@ def test_4e_commit_before_reply_task_and_ordered_commits(monkeypatch):
     assert ws_sess.state.slots["origin"] == "Delhi"
     assert ws_sess.state.slots["destination"] == "Mumbai"
     assert ws_sess.state.slots["date"] == "2026-12-20"
+
+
+def test_4f_domain_switch_transfer_and_cab_pickup_date_time():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    # 1. Flight -> Cab transfer: origin->pickup, destination->dropoff, NO date->pickup_time
+    st = ConversationState(session_id="4f_switch")
+    st.process_user_utterance("flight from Delhi to Mumbai tomorrow for 2 people", today=FROZEN_TODAY)
+    st.process_user_utterance("actually book a cab", today=FROZEN_TODAY)
+    assert st.booking_type == "cab"
+    assert st.slots["pickup"] == "Delhi"
+    assert st.slots["dropoff"] == "Mumbai"
+    assert st.slot_statuses["pickup"] == "inferred"
+    assert st.slot_statuses["dropoff"] == "inferred"
+    assert "pickup_time" not in st.slots
+
+    d_cab = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert d_cab.action == "ask_slot"
+    assert d_cab.target_slot == "pickup_time"
+    assert "carried over" in d_cab.question.lower()
+    assert "Delhi" in d_cab.question and "Mumbai" in d_cab.question
+    # Mentioned only once
+    d_cab_again = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert "carried over" not in d_cab_again.question.lower()
+
+    # Switching back to flight restores archived values
+    st.process_user_utterance("switch back to flight", today=FROZEN_TODAY)
+    assert st.booking_type == "flight"
+    assert st.slots["origin"] == "Delhi"
+    assert st.slots["destination"] == "Mumbai"
+    assert st.slots["date"] == "2026-12-12"
+    assert st.slots["passengers"] == 2
+
+    # 2. Multilingual cab pickup_date + 24h pickup_time parsing
+    for text in (
+        "cab to Airport tomorrow at 5 pm",
+        "taxi al aeropuerto mañana a las 5",
+        "कल शाम 5 बजे एयरपोर्ट के लिए कैब चाहिए",
+    ):
+        cb = ConversationState(session_id="4f_cab_time")
+        cb.process_user_utterance(text, today=FROZEN_TODAY)
+        assert cb.slots["pickup_date"] == "2026-12-12", f"Failed pickup_date on {text}: {cb.slots}"
+        assert cb.slots["pickup_time"] == "17:00", f"Failed pickup_time on {text}: {cb.slots}"
+
+    # 3. Time alone implies today, or tomorrow if already passed in user's timezone
+    now_ist = datetime(2026, 12, 11, 10, 30, tzinfo=ZoneInfo("Asia/Kolkata"))
+    cb_future = ConversationState(session_id="4f_future_t")
+    cb_future.process_user_utterance("cab from Delhi to Noida at 6 pm", today=FROZEN_TODAY, now=now_ist)
+    assert cb_future.slots["pickup_date"] == "2026-12-11"
+    assert cb_future.slots["pickup_time"] == "18:00"
+    d_sum = DialogueManager.decide(cb_future, today=FROZEN_TODAY)
+    assert "today, 11 December" in d_sum.question
+    assert "18:00" in d_sum.question
+
+    cb_passed = ConversationState(session_id="4f_passed_t")
+    cb_passed.process_user_utterance("cab from Delhi to Noida at 8 am", today=FROZEN_TODAY, now=now_ist)
+    assert cb_passed.slots["pickup_date"] == "2026-12-12"
+    assert cb_passed.slots["pickup_time"] == "08:00"

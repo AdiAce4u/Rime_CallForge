@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import asyncio
 import re
 import threading
@@ -31,6 +31,32 @@ from backend.state_validator import (
 )
 
 SlotStatus = Literal["inferred", "confirmed"]
+
+_DOMAIN_TRANSFERS: Dict[Tuple[str, str], Dict[str, str]] = {
+    ("flight", "train"): {
+        "origin": "origin",
+        "destination": "destination",
+        "date": "date",
+        "return_date": "return_date",
+        "passengers": "passengers",
+    },
+    ("train", "flight"): {
+        "origin": "origin",
+        "destination": "destination",
+        "date": "date",
+        "return_date": "return_date",
+        "passengers": "passengers",
+    },
+    ("flight", "hotel"): {"destination": "city", "date": "check_in"},
+    ("train", "hotel"): {"destination": "city", "date": "check_in"},
+    ("flight", "cab"): {"origin": "pickup", "destination": "dropoff"},
+    ("train", "cab"): {"origin": "pickup", "destination": "dropoff"},
+    ("hotel", "cab"): {"city": "pickup"},
+    ("cab", "flight"): {"pickup": "origin", "dropoff": "destination"},
+    ("cab", "train"): {"pickup": "origin", "dropoff": "destination"},
+    ("hotel", "flight"): {"city": "destination"},
+    ("hotel", "train"): {"city": "destination"},
+}
 
 
 def _normalize_transcript(text: str) -> str:
@@ -68,14 +94,15 @@ class ConversationState:
     last_question_value: Any = None
     ask_counts: Dict[str, int] = field(default_factory=dict)
     conflict_ask_counts: Dict[str, int] = field(default_factory=dict)
+    pending_transfer_notice: Optional[Dict[str, Any]] = None
     archived_bookings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _last_transcript_norm: str = ""
     _last_transcript_ts: float = 0.0
 
-    def set_booking_type(self, booking_type: str) -> None:
+    def set_booking_type(self, booking_type: str, today: Optional[date] = None) -> None:
         """
         Switch or initialize booking_type, archiving prior booking slots and
-        preserving compatible/previously archived slot values and statuses.
+        transferring/restoring validated slots via the explicit TRANSFER table.
         """
         normalized = normalize_booking_type(booking_type)
         if not normalized:
@@ -83,71 +110,73 @@ class ConversationState:
         if self.booking_type == normalized:
             return
 
-        if self.booking_type:
-            self.archived_bookings[self.booking_type] = {
+        old_type = self.booking_type
+        if old_type:
+            self.archived_bookings[old_type] = {
                 "slots": dict(self.slots),
                 "confirmed_slots": set(self.confirmed_slots),
                 "slot_statuses": dict(self.slot_statuses),
+                "derived_slots": set(self.derived_slots),
             }
 
         old_slots = dict(self.slots)
-        old_confirmed = set(self.confirmed_slots)
-        old_statuses = dict(self.slot_statuses)
         restored = self.archived_bookings.get(normalized, {})
         restored_slots = restored.get("slots", {})
         restored_confirmed = restored.get("confirmed_slots", set())
         restored_statuses = restored.get("slot_statuses", {})
+        restored_derived = restored.get("derived_slots", set())
 
         new_slots: Dict[str, Any] = {}
         new_confirmed: Set[str] = set()
         new_statuses: Dict[str, SlotStatus] = {}
-
-        shared_mapping = {
-            "origin": ("origin", "pickup"),
-            "pickup": ("pickup", "origin"),
-            "destination": ("destination", "dropoff", "city"),
-            "dropoff": ("dropoff", "destination", "city"),
-            "city": ("city", "destination", "dropoff"),
-            "date": ("date", "check_in", "pickup_time"),
-            "check_in": ("check_in", "date", "pickup_time"),
-            "pickup_time": ("pickup_time", "date", "check_in"),
-            "passengers": ("passengers", "guests"),
-            "guests": ("guests", "passengers"),
-        }
+        new_derived: Set[str] = set()
+        transferred: Dict[str, Any] = {}
+        eff_today = today if today is not None else today_for(self)
 
         schema = BOOKING_SLOT_SCHEMAS[normalized]
         valid_keys = set(schema["required"] + schema["optional"])
+
+        # 1. Restore any previously archived slots for the target booking_type
         for target_key in valid_keys:
-            if target_key in old_slots and old_slots[target_key] not in (None, ""):
-                new_slots[target_key] = old_slots[target_key]
-                new_statuses[target_key] = old_statuses.get(target_key, "inferred")
-                if target_key in old_confirmed:
-                    new_confirmed.add(target_key)
-                continue
-            matched_shared = False
-            for source_key in shared_mapping.get(target_key, ()):
-                if source_key in old_slots and old_slots[source_key] not in (None, ""):
-                    new_slots[target_key] = old_slots[source_key]
-                    new_statuses[target_key] = old_statuses.get(source_key, "inferred")
-                    if source_key in old_confirmed:
-                        new_confirmed.add(target_key)
-                    matched_shared = True
-                    break
-            if not matched_shared and target_key in restored_slots and restored_slots[target_key] not in (None, ""):
+            if target_key in restored_slots and restored_slots[target_key] not in (None, ""):
                 new_slots[target_key] = restored_slots[target_key]
                 new_statuses[target_key] = restored_statuses.get(target_key, "inferred")
                 if target_key in restored_confirmed:
                     new_confirmed.add(target_key)
+                if target_key in restored_derived:
+                    new_derived.add(target_key)
+
+        # 2. Apply explicit per-pair TRANSFER mapping from old_type -> normalized
+        if old_type:
+            transfer_map = _DOMAIN_TRANSFERS.get((old_type, normalized), {})
+            for src_key, dst_key in transfer_map.items():
+                if dst_key in new_slots:
+                    continue
+                val = old_slots.get(src_key)
+                if val in (None, ""):
+                    continue
+                ok, clean_val, _err, _code = SlotValidator.validate_slot_detailed(
+                    dst_key, val, booking_type=normalized, today=eff_today, language=self.language
+                )
+                if ok:
+                    new_slots[dst_key] = clean_val
+                    new_statuses[dst_key] = "inferred"
+                    transferred[dst_key] = clean_val
 
         self.booking_type = normalized
         self.slots = new_slots
         self.slot_statuses = new_statuses
         self.confirmed_slots = new_confirmed
-        self.derived_slots.clear()
+        self.derived_slots = new_derived
         self.last_question_slot = None
         self.last_question_value = None
         self.ask_counts.clear()
         self.conflict_ask_counts.clear()
+        self.pending_transfer_notice = (
+            {"from_type": old_type, "to_type": normalized, "slots": transferred}
+            if transferred
+            else None
+        )
         self.conflicts = [c for c in self.conflicts if c.slot in valid_keys]
         if self.active_intent == "idle":
             self.active_intent = "booking"
@@ -390,6 +419,7 @@ class ConversationState:
         self.last_question_value = None
         self.ask_counts.clear()
         self.conflict_ask_counts.clear()
+        self.pending_transfer_notice = None
         self.archived_bookings.clear()
         self._last_transcript_norm = ""
         self._last_transcript_ts = 0.0
@@ -418,7 +448,7 @@ class ConversationState:
 
         prev_booking_type = self.booking_type
         if extraction.booking_type:
-            self.set_booking_type(extraction.booking_type)
+            self.set_booking_type(extraction.booking_type, today=eff_today)
         topic_changed = bool(extraction.booking_type and prev_booking_type and prev_booking_type != self.booking_type)
 
         handled_last_q_yesno = False
@@ -585,6 +615,7 @@ class ConversationState:
         language: Optional[str] = None,
         dedup_window_sec: float = 2.5,
         today: Optional[date] = None,
+        now: Optional[datetime] = None,
     ) -> ExtractionResult:
         """
         Run extraction, prevent duplicate transcript reprocessing within dedup_window_sec,
@@ -592,9 +623,9 @@ class ConversationState:
         """
         raw = (text or "").strip()
         norm = _normalize_transcript(raw)
-        now = time.monotonic()
+        mono_now = time.monotonic()
 
-        if norm and norm == self._last_transcript_norm and (now - self._last_transcript_ts) <= dedup_window_sec:
+        if norm and norm == self._last_transcript_norm and (mono_now - self._last_transcript_ts) <= dedup_window_sec:
             self.last_update_result = StateUpdateResult(
                 applied_slots={},
                 preserved_slots=self.get_collected_slots(),
@@ -607,10 +638,10 @@ class ConversationState:
             return self.last_extraction or ExtractionResult(intent="unknown", language="eng")
 
         self._last_transcript_norm = norm
-        self._last_transcript_ts = now
+        self._last_transcript_ts = mono_now
 
         eff_today = today if today is not None else today_for(self)
-        extraction = IntentSlotExtractor.extract(raw, state=self, language=language, today=eff_today)
+        extraction = IntentSlotExtractor.extract(raw, state=self, language=language, today=eff_today, now=now)
         self.apply_extraction(extraction, today=eff_today)
         return extraction
 
@@ -620,11 +651,12 @@ class ConversationState:
         language: Optional[str] = None,
         dedup_window_sec: float = 2.5,
         today: Optional[date] = None,
+        now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Extract intent/slots from text, validate/merge state, and return serialized state dict."""
         if not (text or "").strip():
             return self.to_dict()
-        self.extract_and_update(text, language=language, dedup_window_sec=dedup_window_sec, today=today)
+        self.extract_and_update(text, language=language, dedup_window_sec=dedup_window_sec, today=today, now=now)
         return self.to_dict()
 
     def to_dict(self) -> Dict[str, Any]:
