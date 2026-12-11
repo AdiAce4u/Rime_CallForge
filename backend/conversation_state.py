@@ -94,6 +94,8 @@ class ConversationState:
     last_question_value: Any = None
     ask_counts: Dict[str, int] = field(default_factory=dict)
     conflict_ask_counts: Dict[str, int] = field(default_factory=dict)
+    turn_counter: int = 0
+    summary_presented_turn: Optional[int] = None
     pending_transfer_notice: Optional[Dict[str, Any]] = None
     archived_bookings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _last_transcript_norm: str = ""
@@ -172,6 +174,7 @@ class ConversationState:
         self.last_question_value = None
         self.ask_counts.clear()
         self.conflict_ask_counts.clear()
+        self.summary_presented_turn = None
         self.pending_transfer_notice = (
             {"from_type": old_type, "to_type": normalized, "slots": transferred}
             if transferred
@@ -401,6 +404,14 @@ class ConversationState:
     def is_ready_to_confirm(self) -> bool:
         return bool(self.booking_type) and len(self.get_missing_slots()) == 0 and len(self.conflicts) == 0
 
+    def confirm_from_ui(self) -> bool:
+        """Confirm all slots from a UI action only when the booking is ready to confirm."""
+        if not self.is_ready_to_confirm():
+            return False
+        self.confirm_all_collected()
+        self.active_intent = "confirming"
+        return True
+
     def reset(self) -> None:
         self.active_intent = "idle"
         self.booking_type = None
@@ -419,6 +430,8 @@ class ConversationState:
         self.last_question_value = None
         self.ask_counts.clear()
         self.conflict_ask_counts.clear()
+        self.turn_counter = 0
+        self.summary_presented_turn = None
         self.pending_transfer_notice = None
         self.archived_bookings.clear()
         self._last_transcript_norm = ""
@@ -426,6 +439,7 @@ class ConversationState:
 
     def apply_extraction(self, extraction: ExtractionResult, today: Optional[date] = None) -> StateUpdateResult:
         """Merge a validated ExtractionResult into ConversationState and return StateUpdateResult."""
+        self.turn_counter += 1
         self.last_extraction = extraction
         self.language = extraction.language
         self.validation_errors = []
@@ -466,13 +480,27 @@ class ConversationState:
                 self.last_question_value = None
                 reask_last_q_slot = True
 
+        can_confirm_booking = (
+            extraction.is_confirmation
+            and bool(self.booking_type)
+            and not handled_last_q_yesno
+            and self.summary_presented_turn is not None
+            and self.summary_presented_turn == (self.turn_counter - 1)
+            and not extraction.slot_updates
+            and not extraction.is_correction
+        )
+
         if extraction.is_correction:
             self.active_intent = "modifying"
-        elif extraction.is_confirmation and self.booking_type and not handled_last_q_yesno:
+        elif can_confirm_booking:
             self.confirm_all_collected()
             self.active_intent = "confirming" if self.is_ready_to_confirm() else "booking"
         elif extraction.intent == "booking" or handled_last_q_yesno or reask_last_q_slot:
             self.active_intent = "booking"
+        elif extraction.is_confirmation and self.booking_type:
+            # Backchannel / early "ok" before summary -> stay in booking without confirming
+            if self.active_intent == "idle":
+                self.active_intent = "booking"
         elif extraction.intent in ("inquiry", "unknown") and self.active_intent == "idle":
             self.active_intent = extraction.intent
 
@@ -547,7 +575,10 @@ class ConversationState:
                     )
                 )
 
-        if self.booking_type and self.is_ready_to_confirm() and extraction.is_confirmation and not extraction.is_correction:
+        if applied_slots or extraction.is_correction or topic_changed:
+            self.summary_presented_turn = None
+
+        if self.booking_type and self.is_ready_to_confirm() and can_confirm_booking:
             self.active_intent = "confirming"
 
         preserved_slots = {
@@ -674,6 +705,8 @@ class ConversationState:
             "last_question_slot": self.last_question_slot,
             "last_question_value": self.last_question_value,
             "ask_counts": dict(self.ask_counts),
+            "turn_counter": self.turn_counter,
+            "summary_presented_turn": self.summary_presented_turn,
             "conflicts": [c.model_dump() for c in self.conflicts],
             "validation_errors": [e.model_dump() for e in self.validation_errors],
         }

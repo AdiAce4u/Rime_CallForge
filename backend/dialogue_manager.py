@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 from backend.conversation_state import ConversationState
-from backend.dates import spoken_date, today_for
+from backend.dates import spoken_date, spoken_date_range, today_for
 from backend.extraction import BOOKING_SLOT_SCHEMAS, BookingType
 
 if TYPE_CHECKING:
@@ -440,6 +440,7 @@ class DialogueManager:
                 ),
             )
 
+        state.summary_presented_turn = state.turn_counter
         question = f"{transfer_prefix}{conflict_kept_prefix}{cls._format_confirmation_question(booking_type, collected, lang, today=eff_today)}"
         return DialogueDecision(
             action="confirm_booking",
@@ -553,15 +554,21 @@ class DialogueManager:
 
         if booking_type == "hotel":
             city = collected.get("city", "")
-            ci_sp = _fmt_date(collected.get("check_in"))
-            co_sp = _fmt_date(collected.get("check_out")) if collected.get("check_out") else ""
+            ci_raw = collected.get("check_in")
+            co_raw = collected.get("check_out")
+            ci_sp = _fmt_date(ci_raw)
             nights = collected.get("nights")
             guests = collected.get("guests")
             room_type = collected.get("room_type")
+            range_str = (
+                spoken_date_range(ci_raw, co_raw, lang)
+                if isinstance(ci_raw, str) and isinstance(co_raw, str)
+                else ""
+            )
 
             if lang == "hin":
                 nights_part = f", {nights} {'रात' if nights == 1 else 'रातें'}" if nights else ""
-                date_part = f", {ci_sp} से {co_sp}" if (ci_sp and co_sp) else (f", {ci_sp} से" if ci_sp else "")
+                date_part = f", {range_str}" if range_str else (f", {ci_sp} से" if ci_sp else "")
                 opt_parts = []
                 if guests:
                     opt_parts.append(f", {guests} मेहमान")
@@ -570,8 +577,7 @@ class DialogueManager:
                 return f"{city} में होटल{date_part}{nights_part}{''.join(opt_parts)}"
             if lang == "spa":
                 nights_part = f", {nights} {'noche' if nights == 1 else 'noches'}" if nights else ""
-                ci_prep = "de" if ci_sp.startswith(("hoy", "mañana")) else "del"
-                date_part = f", {ci_prep} {ci_sp} al {co_sp}" if (ci_sp and co_sp) else (f", desde el {ci_sp}" if ci_sp else "")
+                date_part = f", del {range_str}" if range_str else (f", desde el {ci_sp}" if ci_sp else "")
                 opt_parts = []
                 if guests:
                     opt_parts.append(f", para {guests} {'huésped' if guests == 1 else 'huéspedes'}")
@@ -579,7 +585,7 @@ class DialogueManager:
                     opt_parts.append(f", habitación {room_type}")
                 return f"Hotel en {city}{date_part}{nights_part}{''.join(opt_parts)}"
             nights_part = f", {nights} {'night' if nights == 1 else 'nights'}" if nights else ""
-            date_part = f", {ci_sp} to {co_sp}" if (ci_sp and co_sp) else (f", from {ci_sp}" if ci_sp else "")
+            date_part = f", {range_str}" if range_str else (f", from {ci_sp}" if ci_sp else "")
             opt_parts = []
             if guests:
                 opt_parts.append(f", for {guests} {'guest' if guests == 1 else 'guests'}")
@@ -590,29 +596,38 @@ class DialogueManager:
         if booking_type in ("flight", "train"):
             origin = collected.get("origin", "")
             dest = collected.get("destination", "")
-            dep_sp = _fmt_date(collected.get("date"))
-            ret_sp = _fmt_date(collected.get("return_date")) if collected.get("return_date") else ""
+            dep_raw = collected.get("date")
+            ret_raw = collected.get("return_date")
+            dep_sp = _fmt_date(dep_raw)
+            range_str = (
+                spoken_date_range(dep_raw, ret_raw, lang)
+                if isinstance(dep_raw, str) and isinstance(ret_raw, str)
+                else ""
+            )
             pax = collected.get("passengers")
             cls_name = collected.get("cabin_class") or collected.get("travel_class")
 
             if lang == "hin":
                 noun = "फ़्लाइट" if booking_type == "flight" else "ट्रेन"
-                ret_part = f", वापसी {ret_sp}" if ret_sp else ""
                 pax_part = f", {pax} यात्री" if pax else ""
                 cls_part = f", {cls_name}" if cls_name else ""
-                return f"{origin} से {dest} के लिए {dep_sp} की {noun}{ret_part}{pax_part}{cls_part}"
+                if range_str:
+                    return f"{origin} से {dest} के लिए {range_str} की {noun}{pax_part}{cls_part}"
+                return f"{origin} से {dest} के लिए {dep_sp} की {noun}{pax_part}{cls_part}"
             if lang == "spa":
                 noun = "Vuelo" if booking_type == "flight" else "Tren"
-                ret_part = f", regreso el {ret_sp}" if ret_sp else ""
                 pax_part = f", para {pax} {'pasajero' if pax == 1 else 'pasajeros'}" if pax else ""
                 cls_part = f", clase {cls_name}" if cls_name else ""
-                return f"{noun} de {origin} a {dest} el {dep_sp}{ret_part}{pax_part}{cls_part}"
+                if range_str:
+                    return f"{noun} de {origin} a {dest} del {range_str}{pax_part}{cls_part}"
+                return f"{noun} de {origin} a {dest} el {dep_sp}{pax_part}{cls_part}"
             noun = "Flight" if booking_type == "flight" else "Train"
-            date_phrase = f" {dep_sp}" if dep_sp.startswith(("today", "tomorrow")) else f" on {dep_sp}"
-            ret_part = f", returning {ret_sp}" if ret_sp else ""
             pax_part = f", for {pax} {'person' if pax == 1 else 'people'}" if pax else ""
             cls_part = f", {cls_name}" if cls_name else ""
-            return f"{noun} from {origin} to {dest}{date_phrase}{ret_part}{pax_part}{cls_part}"
+            if range_str:
+                return f"{noun} from {origin} to {dest}, {range_str}{pax_part}{cls_part}"
+            date_phrase = f" {dep_sp}" if dep_sp.startswith(("today", "tomorrow")) else f" on {dep_sp}"
+            return f"{noun} from {origin} to {dest}{date_phrase}{pax_part}{cls_part}"
 
         # cab
         pickup = collected.get("pickup", "")

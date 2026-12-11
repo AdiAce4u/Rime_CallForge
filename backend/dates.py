@@ -292,6 +292,34 @@ def spoken_date(iso: str, lang: str = "eng", today: Optional[date] = None) -> st
     return base
 
 
+def spoken_date_range(start_iso: str, end_iso: str, lang: str = "eng") -> str:
+    """
+    Format an ISO date range for voice output without relative labels or weekdays
+    (e.g. '12 to 15 December', '12 al 15 de diciembre', '12 से 15 दिसंबर').
+    """
+    norm_lang = lang if lang in ("eng", "hin", "spa") else "eng"
+    try:
+        d1 = date.fromisoformat(start_iso)
+        d2 = date.fromisoformat(end_iso)
+    except (TypeError, ValueError):
+        return f"{start_iso} to {end_iso}"
+
+    m1 = _SPOKEN_MONTHS[norm_lang][d1.month]
+    m2 = _SPOKEN_MONTHS[norm_lang][d2.month]
+    if d1.year == d2.year and d1.month == d2.month:
+        if norm_lang == "hin":
+            return f"{d1.day} से {d2.day} {m2}"
+        if norm_lang == "spa":
+            return f"{d1.day} al {d2.day} de {m2}"
+        return f"{d1.day} to {d2.day} {m2}"
+
+    if norm_lang == "hin":
+        return f"{d1.day} {m1} से {d2.day} {m2}"
+    if norm_lang == "spa":
+        return f"{d1.day} de {m1} al {d2.day} de {m2}"
+    return f"{d1.day} {m1} to {d2.day} {m2}"
+
+
 @dataclass(frozen=True)
 class DateRangeMatch:
     """Resolved ISO date pair and matched character span in the source text."""

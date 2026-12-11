@@ -10,6 +10,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend.conversation_state import ConversationState, Session, SessionManager  # noqa: E402
 from backend.dates import today_for  # noqa: E402
+from backend.dialogue_manager import DialogueManager  # noqa: E402
 import backend.final as final  # noqa: E402
 
 
@@ -25,6 +26,7 @@ def test_supported_booking_types_missing_collected_confirmed():
         "date": (today_for(flight) + timedelta(days=1)).isoformat(),
     }
     assert flight.get_missing_slots() == []
+    assert DialogueManager.decide(flight).action == "confirm_booking"
     flight.process_user_utterance("Yes, confirm")
     assert flight.active_intent == "confirming"
     assert sorted(flight.get_confirmed_slots().keys()) == ["date", "destination", "origin"]
@@ -53,6 +55,7 @@ def test_supported_booking_types_missing_collected_confirmed():
 def test_update_and_correction_unconfirms_modified_slot():
     state = ConversationState(session_id="u_corr")
     state.process_user_utterance("Book a flight from Delhi to Mumbai tomorrow")
+    DialogueManager.decide(state)
     state.process_user_utterance("Yes")
     assert "destination" in state.confirmed_slots
 

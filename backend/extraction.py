@@ -143,6 +143,7 @@ _NON_PLACE_WORDS = frozenset({
     "somewhere", "anywhere", "everything", "help", "reason", "way", "time", "date", "day", "days",
     "night", "nights", "week", "weeks", "weekend",
     "wait", "second", "minute", "fine", "good", "nice", "best", "cheap", "cheapest",
+    "uh", "um", "uhh", "umm", "ah", "ahh", "eh", "oh", "hmm", "hm", "mm", "mhm", "er", "erm",
     "fast", "fastest", "nearest", "closest", "nearby", "around", "tourist", "tourists",
     "some", "any", "what", "which", "where", "when", "how", "why", "who", "dont", "don't",
     "for", "from", "till", "until", "del", "desde", "al", "para", "hasta", "de", "la",

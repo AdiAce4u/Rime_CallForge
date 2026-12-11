@@ -96,6 +96,46 @@ REPLAY_SCENARIOS: Dict[str, Dict[str, Any]] = {
             "check out on the 10th",
         ],
     },
+    "H_language_stickiness": {
+        "description": "language stickiness: 'hotel' alone in an English session stays eng",
+        "utterances": [
+            "I need a flight",
+            "hotel",
+        ],
+    },
+    "I_hotel_context_answers": {
+        "description": "hotel flow with context answers -> summary -> yes",
+        "utterances": [
+            "I want a hotel",
+            "Goa",
+            "from 12th to 15th",
+            "yes",
+        ],
+    },
+    "J_hindi_hotel_bare_answers": {
+        "description": "Hindi hotel flow with bare answers -> Hindi summary -> हाँ",
+        "utterances": [
+            "होटल बुक करना है",
+            "गोवा",
+            "20 दिसंबर से 23 दिसंबर तक",
+            "हाँ",
+        ],
+    },
+    "K_flight_noise_in_middle": {
+        "description": "flight flow with filler noise in the middle",
+        "utterances": [
+            "flight to Mumbai",
+            "um",
+            "tomorrow from Delhi",
+        ],
+    },
+    "L_early_ok_no_confirm": {
+        "description": "early 'ok' before any summary does not confirm",
+        "utterances": [
+            "flight to Mumbai",
+            "ok",
+        ],
+    },
 }
 
 

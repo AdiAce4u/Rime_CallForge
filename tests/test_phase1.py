@@ -63,7 +63,7 @@ def test_outcome_c_hotel_hindi_date_range():
     decision = DialogueManager.decide(st, today=FROZEN_TODAY)
     assert decision.action == "confirm_booking"
     assert "गोवा" in decision.question
-    assert "20 दिसंबर" in decision.question
+    assert "20 से 23 दिसंबर" in decision.question
     assert ":" not in decision.question
     assert "2026-" not in decision.question
 
@@ -547,3 +547,141 @@ def test_4f_domain_switch_transfer_and_cab_pickup_date_time():
     cb_passed.process_user_utterance("cab from Delhi to Noida at 8 am", today=FROZEN_TODAY, now=now_ist)
     assert cb_passed.slots["pickup_date"] == "2026-12-12"
     assert cb_passed.slots["pickup_time"] == "08:00"
+
+
+def test_4g_confirmation_gate_and_confirm_from_ui():
+    st = ConversationState(session_id="4g_gate")
+    st.process_user_utterance("flight to Mumbai", today=FROZEN_TODAY)
+    DialogueManager.decide(st, today=FROZEN_TODAY)
+    # Early "ok" before any summary does NOT confirm
+    st.process_user_utterance("ok", today=FROZEN_TODAY)
+    assert st.active_intent != "confirming"
+
+    st.process_user_utterance("from Delhi tomorrow", today=FROZEN_TODAY)
+    # Even when slots are complete, "yes" BEFORE summary is presented does not confirm
+    st.process_user_utterance("yes", today=FROZEN_TODAY)
+    assert st.active_intent != "confirming"
+
+    # Present summary -> sets summary_presented_turn
+    d_sum = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert d_sum.action == "confirm_booking"
+    assert st.summary_presented_turn == st.turn_counter
+
+    # Summary then "yes, make it Friday" updates date and resets summary_presented_turn (does NOT confirm)
+    st.process_user_utterance("yes, make it Friday", today=FROZEN_TODAY)
+    assert st.active_intent != "confirming"
+    assert st.slots["date"] == "2026-12-18"
+    assert st.summary_presented_turn is None
+
+    # Present fresh summary, then bare "yes" -> confirms!
+    d_sum2 = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert d_sum2.action == "confirm_booking"
+    st.process_user_utterance("yes", today=FROZEN_TODAY)
+    assert st.active_intent == "confirming"
+    assert DialogueManager.decide(st, today=FROZEN_TODAY).action == "complete_booking"
+
+    # confirm_from_ui() works only when complete
+    ui_inc = ConversationState(session_id="4g_ui_inc")
+    ui_inc.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    assert ui_inc.confirm_from_ui() is False
+    ui_inc.process_user_utterance("from 12th to 15th December", today=FROZEN_TODAY)
+    assert ui_inc.confirm_from_ui() is True
+    assert ui_inc.active_intent == "confirming"
+
+
+def test_4h_summary_wording_ranges_vs_single_dates():
+    # Scenario A range summary: no "tomorrow", no weekday names
+    st_a = ConversationState(session_id="4h_a")
+    st_a.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    st_a.process_user_utterance("from 12th to 15th December", today=FROZEN_TODAY)
+    q_a = DialogueManager.decide(st_a, today=FROZEN_TODAY).question
+    assert "12 to 15 December" in q_a
+    for forbidden in ("tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"):
+        assert forbidden not in q_a.lower()
+
+    # Scenario D Spanish range summary: no "mañana", no weekday names
+    st_d = ConversationState(session_id="4h_d")
+    st_d.process_user_utterance("Quiero un hotel en Madrid del 12 al 15 de diciembre", today=FROZEN_TODAY)
+    q_d = DialogueManager.decide(st_d, today=FROZEN_TODAY).question
+    assert "del 12 al 15 de diciembre" in q_d
+    for forbidden in ("mañana", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"):
+        assert forbidden not in q_d.lower()
+
+    # Cross-month range summary
+    st_ny = ConversationState(session_id="4h_ny")
+    st_ny.process_user_utterance("hotel in Goa from 28 to 2 January", today=FROZEN_TODAY)
+    q_ny = DialogueManager.decide(st_ny, today=FROZEN_TODAY).question
+    assert "28 December to 2 January" in q_ny
+
+    # Single-date flight summary keeps "tomorrow, 12 December"
+    st_fl = ConversationState(session_id="4h_fl")
+    st_fl.process_user_utterance("flight from Delhi to Mumbai tomorrow for 2 people", today=FROZEN_TODAY)
+    q_fl = DialogueManager.decide(st_fl, today=FROZEN_TODAY).question
+    assert "tomorrow, 12 December" in q_fl
+
+
+def test_outcomes_h_to_l():
+    # H) Language stickiness: "hotel" alone in an English session stays eng
+    st_h = ConversationState(session_id="out_h")
+    st_h.process_user_utterance("I need a flight", today=FROZEN_TODAY)
+    assert st_h.language == "eng"
+    st_h.process_user_utterance("hotel", today=FROZEN_TODAY)
+    assert st_h.language == "eng"
+
+    # I) Hotel flow with context answers
+    st_i = ConversationState(session_id="out_i")
+    st_i.process_user_utterance("I want a hotel", today=FROZEN_TODAY)
+    d1 = DialogueManager.decide(st_i, today=FROZEN_TODAY)
+    assert d1.target_slot == "city"
+    st_i.process_user_utterance("Goa", today=FROZEN_TODAY)
+    d2 = DialogueManager.decide(st_i, today=FROZEN_TODAY)
+    assert d2.target_slot == "check_in"
+    st_i.process_user_utterance("from 12th to 15th", today=FROZEN_TODAY)
+    assert st_i.slots["city"] == "Goa"
+    assert st_i.slots["check_in"] == "2026-12-12"
+    assert st_i.slots["check_out"] == "2026-12-15"
+    assert st_i.slots["nights"] == 3
+    d3 = DialogueManager.decide(st_i, today=FROZEN_TODAY)
+    assert d3.action == "confirm_booking"
+    assert "12 to 15 December" in d3.question
+    assert st_i.active_intent != "confirming"
+    st_i.process_user_utterance("yes", today=FROZEN_TODAY)
+    assert DialogueManager.decide(st_i, today=FROZEN_TODAY).action == "complete_booking"
+
+    # J) Hindi hotel flow with bare answers
+    st_j = ConversationState(session_id="out_j")
+    st_j.process_user_utterance("होटल बुक करना है", today=FROZEN_TODAY)
+    assert st_j.language == "hin"
+    assert DialogueManager.decide(st_j, today=FROZEN_TODAY).target_slot == "city"
+    st_j.process_user_utterance("गोवा", today=FROZEN_TODAY)
+    assert st_j.slots["city"] == "गोवा"
+    assert DialogueManager.decide(st_j, today=FROZEN_TODAY).target_slot == "check_in"
+    st_j.process_user_utterance("20 दिसंबर से 23 दिसंबर तक", today=FROZEN_TODAY)
+    d_j_sum = DialogueManager.decide(st_j, today=FROZEN_TODAY)
+    assert d_j_sum.action == "confirm_booking"
+    assert "20 से 23 दिसंबर" in d_j_sum.question
+    st_j.process_user_utterance("हाँ", today=FROZEN_TODAY)
+    assert DialogueManager.decide(st_j, today=FROZEN_TODAY).action == "complete_booking"
+
+    # K) Flight flow with noise in the middle
+    st_k = ConversationState(session_id="out_k")
+    st_k.process_user_utterance("flight to Mumbai", today=FROZEN_TODAY)
+    dk1 = DialogueManager.decide(st_k, today=FROZEN_TODAY)
+    assert dk1.target_slot == "origin"
+    st_k.process_user_utterance("um", today=FROZEN_TODAY)
+    dk2 = DialogueManager.decide(st_k, today=FROZEN_TODAY)
+    assert dk2.target_slot == "origin"
+    assert "for example" in dk2.question.lower()
+    st_k.process_user_utterance("tomorrow from Delhi", today=FROZEN_TODAY)
+    assert st_k.slots["origin"] == "Delhi"
+    assert st_k.slots["destination"] == "Mumbai"
+    assert st_k.slots["date"] == "2026-12-12"
+    assert DialogueManager.decide(st_k, today=FROZEN_TODAY).action == "confirm_booking"
+
+    # L) Early "ok" before any summary does not confirm anything
+    st_l = ConversationState(session_id="out_l")
+    st_l.process_user_utterance("flight to Mumbai", today=FROZEN_TODAY)
+    DialogueManager.decide(st_l, today=FROZEN_TODAY)
+    st_l.process_user_utterance("ok", today=FROZEN_TODAY)
+    assert st_l.active_intent != "confirming"
+    assert DialogueManager.decide(st_l, today=FROZEN_TODAY).action == "ask_slot"

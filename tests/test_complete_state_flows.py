@@ -74,6 +74,7 @@ def test_1_multiturn_booking_all_four_types_end_to_end():
 def test_2_user_corrections_to_previously_provided_details():
     st = ConversationState(session_id="corr_e2e")
     st.process_user_utterance("Book a flight from Delhi to Mumbai tomorrow for 2 passengers")
+    DialogueManager.decide(st)
     st.process_user_utterance("Yes, confirm")
     assert set(st.get_confirmed_slots().keys()) == {"origin", "destination", "date", "passengers"}
 
@@ -141,6 +142,7 @@ def test_4_english_hindi_and_spanish_multiturn_conversations():
     hi.process_user_utterance("कल")
     assert hi.language == "hin"
     assert hi.slots["date"] == (today_for(hi) + timedelta(days=1)).isoformat()
+    assert DialogueManager.decide(hi).action == "confirm_booking"
     hi.process_user_utterance("हाँ")
     d_hi = DialogueManager.decide(hi)
     assert d_hi.action == "complete_booking"
@@ -157,6 +159,7 @@ def test_4_english_hindi_and_spanish_multiturn_conversations():
     assert es.slots["nights"] == 3
     es.process_user_utterance("No, mejor cuatro noches")
     assert es.slots["nights"] == 4
+    assert DialogueManager.decide(es).action == "confirm_booking"
     es.process_user_utterance("Sí")
     d_es = DialogueManager.decide(es)
     assert d_es.action == "complete_booking"
