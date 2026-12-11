@@ -301,7 +301,6 @@ def replay_utterances(
                     + (",ACTIVE" if f["active"] else "")
                     + ")"
                     for f in f_state["fields"]
-                    if f["value"] is not None or f["active"]
                 ]
                 print(
                     f"    form_state: title={f_state['title']!r} seq={f_state['seq']} "

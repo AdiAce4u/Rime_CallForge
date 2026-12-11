@@ -137,7 +137,10 @@ def form_payload(
     schema = BOOKING_SLOT_SCHEMAS[btype]
     required_slots = list(schema["required"])
     optional_slots = list(schema["optional"])
-    ordered_slots = required_slots + optional_slots
+    if btype == "hotel":
+        ordered_slots = ["city", "check_in", "check_out", "nights", "guests", "room_type"]
+    else:
+        ordered_slots = required_slots + optional_slots
 
     missing = state.get_missing_slots()
     active_slot = missing[0] if missing else None

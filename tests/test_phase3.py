@@ -59,7 +59,7 @@ def test_3a_form_payload_order_statuses_derived_active_progress_and_seq():
     p1 = form_payload(st, "eng", FROZEN_TODAY)
     assert p1["type"] == "form_state"
     assert p1["booking_type"] == "hotel"
-    assert [f["slot"] for f in p1["fields"]] == ["city", "check_in", "nights", "check_out", "guests", "room_type"]
+    assert [f["slot"] for f in p1["fields"]] == ["city", "check_in", "check_out", "nights", "guests", "room_type"]
 
     by_slot = {f["slot"]: f for f in p1["fields"]}
     assert by_slot["city"]["value"] == "Goa"
