@@ -144,11 +144,16 @@ _ENGLISH_INDICATORS = frozenset({
 })
 
 
-def detect_language_from_text(text: str, default_language: str = "eng") -> str:
+def detect_language_from_text(
+    text: str,
+    default_language: str = "eng",
+    min_margin: int = 2,
+) -> str:
     """
     Detect English ('eng'), Hindi ('hin'), or Spanish ('spa') from user text.
     Uses strong script/diacritic signals and scored indicator hits, requiring a
-    margin >= 2 to switch away from default_language.
+    margin >= min_margin (2 for active sessions, 1 for fresh sessions) to switch
+    away from default_language.
     """
     default_lang = default_language if default_language in ("eng", "hin", "spa") else "eng"
     if not text or not text.strip():
@@ -183,7 +188,8 @@ def detect_language_from_text(text: str, default_language: str = "eng") -> str:
     best_lang = top_langs[0]
     if best_lang == default_lang:
         return default_lang
-    if (scores[best_lang] - scores[default_lang]) >= 2:
+    required_margin = max(1, min_margin)
+    if (scores[best_lang] - scores[default_lang]) >= required_margin:
         return best_lang
     return default_lang
 

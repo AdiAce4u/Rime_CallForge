@@ -351,7 +351,12 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         active_agent_text = ""
 
         async with ws_session.async_lock():
-            detected_key = detect_language_from_text(user_text, default_language=ws_session.state.language)
+            is_fresh = len(ws_session.history) == 0 and ws_session.state.last_extraction is None
+            detected_key = detect_language_from_text(
+                user_text,
+                default_language=ws_session.state.language,
+                min_margin=1 if is_fresh else 2,
+            )
             profile = resolve_voice_profile(detected_key, preferred_voice)
             speaker = profile["speaker"]
             rime_lang = profile["lang"]
@@ -804,7 +809,12 @@ async def handle_concierge_chat(req: ChatRequest):
 
     session = session_manager.get_session(req.session_id)
     async with session.async_lock():
-        detected_key = detect_language_from_text(user_text, default_language=session.state.language)
+        is_fresh = len(session.history) == 0 and session.state.last_extraction is None
+        detected_key = detect_language_from_text(
+            user_text,
+            default_language=session.state.language,
+            min_margin=1 if is_fresh else 2,
+        )
         profile = resolve_voice_profile(detected_key, req.voice)
         speaker = profile["speaker"]
         rime_lang = profile["lang"]
@@ -886,7 +896,12 @@ async def handle_audio_turn(
 
     session = session_manager.get_session(session_id)
     async with session.async_lock():
-        detected_key = detect_language_from_text(user_transcript, default_language=session.state.language)
+        is_fresh = len(session.history) == 0 and session.state.last_extraction is None
+        detected_key = detect_language_from_text(
+            user_transcript,
+            default_language=session.state.language,
+            min_margin=1 if is_fresh else 2,
+        )
         profile = resolve_voice_profile(detected_key, voice)
         speaker = profile["speaker"]
         rime_lang = profile["lang"]
