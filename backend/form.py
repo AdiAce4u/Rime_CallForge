@@ -179,6 +179,7 @@ def form_payload(
 
     return {
         "type": "form_state",
+        "language": lkey,
         "booking_type": btype,
         "title": BOOKING_TITLES.get(btype, {}).get(lkey, f"{btype.title()} booking"),
         "fields": fields,

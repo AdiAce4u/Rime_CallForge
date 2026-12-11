@@ -1534,3 +1534,265 @@ body {
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+/* ==========================================================================
+   Live Booking Form Panel (Phase 3E - Desktop Right Column / Mobile Stacked Above)
+   ========================================================================== */
+.concierge-workspace {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 22px;
+  max-width: 1220px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.concierge-workspace .concierge-card {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+}
+
+.booking-form-panel {
+  width: 370px;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, var(--bg-card) 0%, var(--bg-card-gradient-end) 100%);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-xl);
+  padding: 22px 22px 20px;
+  box-shadow: var(--card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  opacity: 0;
+  transform: translateX(18px);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.booking-form-panel.is-visible {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.booking-form-panel.hidden {
+  display: none;
+}
+
+.bf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bf-title {
+  font-family: var(--font-display);
+  font-size: 1.12rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 0;
+}
+
+.bf-progress {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent-green);
+  background: var(--accent-green-bg);
+  border: 1px solid var(--accent-green-border);
+  border-radius: var(--radius-full);
+  padding: 3px 10px;
+}
+
+.bf-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--bg-card-inner);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.bf-progress-bar {
+  height: 100%;
+  background: var(--accent-green);
+  transition: width 0.25s ease;
+}
+
+.bf-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bf-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card-subtle);
+  transition: border-color 0.2s ease, background-color 0.2s ease, opacity 0.2s ease;
+}
+
+.bf-row.is-active {
+  border-color: var(--accent-cyan);
+  box-shadow: 0 0 0 2px var(--accent-cyan-bg);
+}
+
+.bf-row.is-filled {
+  border-color: var(--accent-green-border);
+}
+
+.bf-row.has-error {
+  border-color: var(--accent-red);
+}
+
+.bf-row.is-preview .bf-input {
+  opacity: 0.72;
+  font-style: italic;
+}
+
+@keyframes bfFlash {
+  0% { background-color: var(--accent-green-bg); }
+  100% { background-color: var(--bg-card-subtle); }
+}
+
+.bf-row.is-flash {
+  animation: bfFlash 0.65s ease;
+}
+
+.bf-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bf-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.bf-required-mark {
+  color: var(--accent-cyan);
+}
+
+.bf-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+}
+
+.bf-auto-tag {
+  font-style: italic;
+  color: var(--text-muted);
+  background: var(--bg-pill);
+  border: 1px solid var(--border-pill);
+  border-radius: var(--radius-xs);
+  padding: 1px 6px;
+}
+
+.bf-auto-tag.hidden,
+.bf-error.hidden,
+.bf-banner-error.hidden,
+.bf-completion-note.hidden {
+  display: none;
+}
+
+.bf-status-icon {
+  color: var(--accent-green);
+  font-weight: 700;
+}
+
+.bf-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  font-family: var(--font-body);
+  font-size: 0.88rem;
+  outline: none;
+}
+
+.bf-row.is-derived .bf-input {
+  font-style: italic;
+}
+
+.bf-input:focus {
+  border-color: var(--border-focus);
+}
+
+.bf-error,
+.bf-banner-error {
+  font-size: 0.76rem;
+  color: var(--accent-red);
+}
+
+.bf-completion-note {
+  font-size: 0.78rem;
+  color: var(--accent-cyan);
+  background: var(--accent-cyan-bg);
+  border: 1px solid var(--accent-cyan-border);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+}
+
+.bf-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.bf-btn {
+  flex: 1;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-btn);
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+
+.bf-btn-confirm {
+  background: var(--accent-green);
+  color: #ffffff;
+  border-color: var(--accent-green);
+}
+
+.bf-btn-confirm:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.bf-btn-cancel {
+  background: var(--bg-btn);
+  color: var(--text-secondary);
+}
+
+.bf-btn-cancel:hover {
+  background: var(--bg-btn-hover);
+}
+
+@media (max-width: 700px) {
+  .concierge-workspace {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .booking-form-panel {
+    width: 100%;
+    padding: 16px;
+    transform: translateY(-8px);
+  }
+  .booking-form-panel.is-visible {
+    transform: translateY(0);
+  }
+}

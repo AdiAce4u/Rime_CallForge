@@ -168,8 +168,10 @@
           </div>
         </div>
 
-        <!-- Main Live Concierge Card -->
-        <div class="concierge-card">
+        <!-- Live Concierge Workspace (Chat + Slide-in Booking Form) -->
+        <div class="concierge-workspace" id="concierge-workspace">
+          <!-- Main Live Concierge Card -->
+          <div class="concierge-card">
           <!-- Ready Badge -->
           <div class="service-ready-badge">
             <span class="status-dot green"></span>
@@ -257,6 +259,10 @@
               </button>
             </form>
           </div>
+        </div>
+
+          <!-- Live Booking Form Panel (slides in when booking type detected) -->
+          <aside class="booking-form-panel hidden" id="booking-form-panel" aria-label="Booking Details"></aside>
         </div>
       </section>
 
@@ -479,6 +485,7 @@
     </main>
   </div>
 
+  <script src="/static/form_render.js?v=1.0.0"></script>
   <script src="/static/app.js?v=3.0.0"></script>
 </body>
 

@@ -34,6 +34,8 @@ const state = {
   nextAudioStartTime: 0,
   playbackGeneration: 0,
   activeFallbackAudio: null,
+  // Live Booking Form Controller
+  bookingForm: null,
   // Tab 3: Live Audio Transcriber
   transcriberRecording: false,
   transcriberRecorder: null,
@@ -46,11 +48,44 @@ const state = {
 
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
+  initBookingForm();
   initAuth();
   loadSystemStatus();
   setupVoiceSelector();
   fetchServiceLogs();
 });
+
+function initBookingForm() {
+  const panel = document.getElementById("booking-form-panel");
+  const workspace = document.getElementById("concierge-workspace");
+  if (!panel || !window.BookingFormRender) return;
+  const { BookingFormController } = window.BookingFormRender;
+  state.bookingForm = new BookingFormController(panel, {
+    lang: state.selectedLanguage,
+    onEdit: (slot, value) => {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "slot_edit", slot, value }));
+      }
+    },
+    onConfirm: () => {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "form_confirm" }));
+      }
+    },
+    onCancel: () => {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "form_cancel" }));
+      } else if (state.bookingForm) {
+        state.bookingForm.clear();
+      }
+    },
+    onVisibilityChange: (visible) => {
+      if (workspace) {
+        workspace.classList.toggle("form-visible", Boolean(visible));
+      }
+    },
+  });
+}
 
 // ============================================================================
 // System Status & Top Bar
@@ -95,6 +130,10 @@ function getClientTimezone() {
 function onVoiceSelectionChanged(voiceId) {
   state.selectedVoice = voiceId;
   updateLanguagePill(voiceId);
+  if (state.bookingForm) {
+    const langKey = voiceId === "nadi" ? "hin" : voiceId === "luz" ? "spa" : "eng";
+    state.bookingForm.setLanguage(langKey);
+  }
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     state.ws.send(JSON.stringify({ type: "config", voice: voiceId, timezone: getClientTimezone() }));
   }
@@ -128,14 +167,17 @@ function applyDetectedLanguage(detectedLang, speaker) {
     state.selectedVoice = "nadi";
     state.selectedLanguage = "hi";
     updateLanguagePill("nadi", "hin");
+    if (state.bookingForm) state.bookingForm.setLanguage("hin");
   } else if (detectedLang === "spa" || speaker === "luz") {
     state.selectedVoice = "luz";
     state.selectedLanguage = "es";
     updateLanguagePill("luz", "spa");
+    if (state.bookingForm) state.bookingForm.setLanguage("spa");
   } else if (detectedLang === "eng" || speaker === "astra" || speaker === "marsh") {
     state.selectedVoice = speaker === "marsh" ? "marsh" : "astra";
     state.selectedLanguage = "en";
     updateLanguagePill(state.selectedVoice, "eng");
+    if (state.bookingForm) state.bookingForm.setLanguage("eng");
   }
   const sel = document.getElementById("header-voice-select");
   if (sel) {
@@ -388,12 +430,46 @@ function handleVoiceSocketMessage(rawData) {
       break;
     }
 
+    case "form_state": {
+      if (state.bookingForm) {
+        state.bookingForm.applyFormState(data, data.language || state.selectedLanguage);
+      }
+      break;
+    }
+
+    case "form_preview": {
+      if (state.bookingForm && data.slots) {
+        state.bookingForm.applyPreview(data.slots);
+      }
+      break;
+    }
+
+    case "form_error": {
+      if (state.bookingForm) {
+        state.bookingForm.applyFormError(data);
+      }
+      break;
+    }
+
+    case "form_clear": {
+      if (state.bookingForm) {
+        state.bookingForm.clear();
+      }
+      break;
+    }
+
     case "turn_complete": {
       if (typeof data.turn_seq === "number" && data.turn_seq < state.minValidTurnSeq) {
         break;
       }
       if (data.detected_language || data.speaker) {
         applyDetectedLanguage(data.detected_language, data.speaker);
+      }
+      if (state.bookingForm && data.text) {
+        const low = data.text.toLowerCase();
+        if (low.includes("not connected") || data.text.includes("उपलब्ध नहीं") || low.includes("no está disponible")) {
+          state.bookingForm.setCompletionNote(data.text);
+        }
       }
       if (state.activeAgentTurn && data.latency) {
         updateTurnTelemetry(state.activeAgentTurn.telemetryEl, data.latency);
@@ -527,6 +603,7 @@ async function startContinuousMic() {
 
       try {
         ws.send(JSON.stringify({ type: "config", voice: state.selectedVoice, timezone: getClientTimezone() }));
+        ws.send(JSON.stringify({ type: "form_sync" }));
       } catch (e) {}
 
       if (useWorklet) {
@@ -907,6 +984,11 @@ async function sendConciergeMessage(rawText) {
       if (data.detected_language || data.speaker) {
         applyDetectedLanguage(data.detected_language, data.speaker);
       }
+      if (state.bookingForm) {
+        if (data.form_state) {
+          state.bookingForm.applyFormState(data.form_state, data.detected_language || state.selectedLanguage);
+        }
+      }
       appendChatTurn("agent", data.agent_reply, data.latency, data.speaker);
       if (data.audio_base64) {
         enqueueAgentAudio(data.audio_base64);
@@ -1055,6 +1137,9 @@ function clearConciergeChat() {
   state.chatTurns = [];
   state.activeAgentTurn = null;
   updateTurnCounter();
+  if (state.bookingForm) {
+    state.bookingForm.clear();
+  }
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     try {
       state.ws.send(JSON.stringify({ type: "clear_history" }));
