@@ -280,7 +280,10 @@ class IntentSlotExtractor:
     ) -> ExtractionResult:
         """Extract and validate intent, language, booking type, slots, and corrections."""
         raw = (text or "").strip()
-        detected_lang = cls._normalize_lang(language or detect_language_from_text(raw))
+        default_lang = state.language if state else "eng"
+        detected_lang = cls._normalize_lang(
+            language or detect_language_from_text(raw, default_language=default_lang)
+        )
         if not raw:
             return ExtractionResult(intent="unknown", language=detected_lang, confidence=0.0)
 

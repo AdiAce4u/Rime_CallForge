@@ -10,24 +10,41 @@ from typing import Dict, List, Optional, Tuple
 
 from backend.config import VOICE_PROFILES
 
-# High-frequency Hindi & Hinglish markers (excluding city/transport nouns)
+# High-frequency Hindi & Hinglish markers (excluding loanwords and city/transport nouns)
 _HINDI_INDICATORS = frozenset({
     "kya", "hai", "hain", "kyon", "kaise", "kripya", "namaste", "namaskar",
     "kaun", "batao", "bataiye", "samjha", "samjhao", "samjhaiye", "madad",
     "sakte", "sakta", "sakti", "hoga", "hogi", "hote", "hoti", "accha", "theek",
     "pucho", "puchna", "sawal", "prashna", "uttar", "mujhe", "mera", "meri",
-    "aap", "tum", "hum", "yeh", "woh", "nahi", "haan",
-    "karni", "karna", "kare", "karenge", "kijiye", "bhi", "jana", "jane",
+    "aap", "tum", "yeh", "woh", "nahi", "haan",
+    "karni", "karna", "karenge", "kijiye", "bhi", "jana",
     "shukriya", "kitna", "kitne", "kitni", "chalna", "chalo", "chahiye", "dhanyawad",
     "dhanyavaad", "pranam", "jaldi", "taraf", "idhar", "udhar", "baat", "shuru",
+    "kal", "aaj", "parso", "liye", "mein", "raat", "baje", "karo",
 })
 
 _SPANISH_INDICATORS = frozenset({
-    "hola", "gracias", "por favor", "qué", "que", "dónde", "donde", "cómo",
-    "como", "cuándo", "cuando", "quiero", "necesito", "ayuda", "estudiar",
-    "aprender", "explicar", "explica", "profesor", "profe", "clase", "curso",
-    "buenos días", "buenas tardes", "buenas noches", "¿", "¡", "reserva", "vuelo", "hotel",
+    "hola", "gracias", "qué", "que", "dónde", "donde", "cómo", "como", "cuándo", "cuando",
+    "quiero", "necesito", "ayuda", "estudiar", "aprender", "explicar", "explica",
+    "profesor", "profe", "clase", "curso", "reserva", "reservar", "vuelo", "vuelos",
+    "tren", "trenes", "habitación", "habitacion", "noches", "noche", "mañana", "manana",
+    "hoy", "ahora", "desde", "hasta", "para", "un", "una", "unos", "unas", "en",
+    "del", "al", "el", "la", "los", "las", "de", "con", "pasajeros", "personas",
+    "huéspedes", "huespedes", "ciudad", "destino", "origen", "mejor", "cambiar",
+    "cambia", "cancelar", "anular", "confirmo", "adelante", "claro",
+    "dos", "tres", "cuatro", "cinco", "seis",
+    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+    "septiembre", "octubre", "noviembre", "diciembre",
+    "lunes", "martes", "jueves", "viernes", "domingo",
 })
+
+_SPANISH_PHRASES = (
+    "por favor",
+    "buenos días",
+    "buenas tardes",
+    "buenas noches",
+    "pasado mañana",
+)
 
 # Unicode emoji & symbol blocks (preserves Devanagari U+0900..U+097F and ZWJ conjuncts)
 EMOJI_PATTERN = re.compile(
@@ -120,9 +137,9 @@ class ThinkTagStripper:
 _ENGLISH_INDICATORS = frozenset({
     "i", "me", "my", "you", "your", "we", "the", "a", "an", "to", "from", "in", "at", "on", "for",
     "is", "are", "am", "was", "will", "would", "can", "could", "please", "thanks", "thank",
-    "yes", "no", "yeah", "ok", "okay", "hi", "hello", "hey", "help",
+    "yes", "yeah", "hi", "hello", "hey", "help",
     "book", "reserve", "find", "search", "want", "need", "change", "cancel", "confirm",
-    "flight", "flights", "train", "trains", "hotel", "hotels", "cab", "cabs", "taxi",
+    "flight", "flights", "train", "trains", "cab", "cabs", "room", "stay",
     "today", "tomorrow", "tonight", "now", "next", "nights", "night", "passengers", "people",
 })
 
@@ -130,23 +147,45 @@ _ENGLISH_INDICATORS = frozenset({
 def detect_language_from_text(text: str, default_language: str = "eng") -> str:
     """
     Detect English ('eng'), Hindi ('hin'), or Spanish ('spa') from user text.
-    Preserves default_language for language-neutral follow-ups (e.g., bare numbers or city names).
+    Uses strong script/diacritic signals and scored indicator hits, requiring a
+    margin >= 2 to switch away from default_language.
     """
-    if not text:
-        return default_language if default_language in ("eng", "hin", "spa") else "eng"
+    default_lang = default_language if default_language in ("eng", "hin", "spa") else "eng"
+    if not text or not text.strip():
+        return default_lang
     if re.search(r"[\u0900-\u097F]", text):
         return "hin"
     lower = text.lower()
     if any(c in lower for c in ("ñ", "á", "é", "í", "ó", "ú", "ü", "¿", "¡")):
         return "spa"
+
     words = set(re.findall(r"\b\w+\b", lower))
-    if words.intersection(_HINDI_INDICATORS):
-        return "hin"
-    if words.intersection(_SPANISH_INDICATORS):
-        return "spa"
-    if words.intersection(_ENGLISH_INDICATORS):
-        return "eng"
-    return default_language if default_language in ("eng", "hin", "spa") else "eng"
+    if not words:
+        return default_lang
+
+    scores: Dict[str, int] = {
+        "eng": len(words & _ENGLISH_INDICATORS),
+        "hin": len(words & _HINDI_INDICATORS),
+        "spa": len(words & _SPANISH_INDICATORS),
+    }
+    for phrase in _SPANISH_PHRASES:
+        if phrase in lower:
+            scores["spa"] += 2
+
+    max_score = max(scores.values())
+    if max_score == 0:
+        return default_lang
+
+    top_langs = [lang for lang, sc in scores.items() if sc == max_score]
+    if len(top_langs) > 1:
+        return default_lang
+
+    best_lang = top_langs[0]
+    if best_lang == default_lang:
+        return default_lang
+    if (scores[best_lang] - scores[default_lang]) >= 2:
+        return best_lang
+    return default_lang
 
 
 def resolve_voice_profile(detected_key: str, preferred_voice: Optional[str] = None) -> Dict[str, str]:
