@@ -554,6 +554,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             )
         )
         await asyncio.sleep(0)
+        await asyncio.sleep(0)
 
     def _measure_stt_ms(now: float) -> float:
         # 1. Prefer exact PCM16 audio-cursor matching against Deepgram's (start + duration)
