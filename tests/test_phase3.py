@@ -413,3 +413,45 @@ def test_3b_barge_in_does_not_lose_or_duplicate_form_state_and_3d_preview(monkey
             assert {f["slot"]: f for f in fs2["fields"]}["destination"]["value"] == "Mumbai"
             assert {f["slot"]: f for f in fs2["fields"]}["origin"]["value"] == "Delhi"
             _recv_until(ws, "turn_complete")
+
+
+def test_outcomes_t_through_y_via_replay():
+    from tests.replay import REPLAY_SCENARIOS, replay_utterances
+
+    res_t = replay_utterances(REPLAY_SCENARIOS["T_form_hotel_open"]["utterances"], session_id="rep_t", verbose=False)
+    fs_t = res_t[0]["form_state"]
+    mt = {f["slot"]: f for f in fs_t["fields"]}
+    assert mt["city"]["value"] == "Goa" and mt["city"]["status"] == "confirmed"
+    assert mt["check_in"]["active"] is True
+    assert fs_t["progress"] == {"done": 1, "total": 3}
+
+    res_u = replay_utterances(REPLAY_SCENARIOS["U_form_hotel_range_complete"]["utterances"], session_id="rep_u", verbose=False)
+    fs_u = res_u[-1]["form_state"]
+    mu = {f["slot"]: f for f in fs_u["fields"]}
+    assert mu["check_in"]["value"] == "2026-12-12"
+    assert mu["check_out"]["value"] == "2026-12-15"
+    assert mu["nights"]["derived"] is True and mu["nights"]["value"] == 3
+    assert fs_u["progress"] == {"done": 3, "total": 3} and fs_u["complete"] is True
+
+    res_v = replay_utterances(REPLAY_SCENARIOS["V_form_slot_edit_checkout"]["utterances"], session_id="rep_v", verbose=False)
+    assert res_v[2]["decision"].action == "confirm_booking"
+    assert "4 nights" in res_v[2]["decision"].question
+    assert res_v[3]["decision"].action == "complete_booking"
+
+    res_w = replay_utterances(REPLAY_SCENARIOS["W_form_domain_switch_cab"]["utterances"], session_id="rep_w", verbose=False)
+    fs_w = res_w[-1]["form_state"]
+    mw = {f["slot"]: f for f in fs_w["fields"]}
+    assert fs_w["booking_type"] == "cab"
+    assert mw["pickup"]["status"] == "inferred" and mw["dropoff"]["status"] == "inferred"
+    assert mw["pickup_time"]["active"] is True
+
+    res_x = replay_utterances(REPLAY_SCENARIOS["X_form_hindi_flow"]["utterances"], session_id="rep_x", verbose=False)
+    fs_x = res_x[-1]["form_state"]
+    assert fs_x["language"] == "hin"
+    assert "होटल" in fs_x["title"]
+    assert fs_x["progress"] == {"done": 3, "total": 3}
+
+    res_y = replay_utterances(REPLAY_SCENARIOS["Y_form_invalid_edit_checkout"]["utterances"], session_id="rep_y", verbose=False)
+    assert res_y[-1]["form_error"]["code"] == "checkout_before_checkin"
+    my = {f["slot"]: f for f in res_y[-1]["form_state"]["fields"]}
+    assert my["check_out"]["value"] == "2026-12-15"

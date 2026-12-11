@@ -26,8 +26,9 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from backend.conversation_state import ConversationState  # noqa: E402
 from backend.dialogue_manager import DialogueDecision, DialogueManager  # noqa: E402
-from backend.extraction import ExtractionResult, IntentSlotExtractor  # noqa: E402
-from backend.state_validator import StateUpdateResult  # noqa: E402
+from backend.extraction import BOOKING_SLOT_SCHEMAS, ExtractionResult, IntentSlotExtractor  # noqa: E402
+from backend.form import form_payload, localized_error_message  # noqa: E402
+from backend.state_validator import SlotValidator, StateUpdateResult  # noqa: E402
 
 REPLAY_SCENARIOS: Dict[str, Dict[str, Any]] = {
     "A_hotel_en_date_range": {
@@ -136,31 +137,126 @@ REPLAY_SCENARIOS: Dict[str, Dict[str, Any]] = {
             "ok",
         ],
     },
+    "T_form_hotel_open": {
+        "description": "Outcome T: hotel in Goa opens form, city confirmed, check_in active, 1/3",
+        "utterances": [
+            "I need a hotel in Goa",
+        ],
+    },
+    "U_form_hotel_range_complete": {
+        "description": "Outcome U: range fills check_in+check_out, nights derived, 3/3 complete",
+        "utterances": [
+            "I need a hotel in Goa",
+            "from 12th to 15th December",
+        ],
+    },
+    "V_form_slot_edit_checkout": {
+        "description": "Outcome V: slot_edit check_out=2026-12-16 derives nights=4, re-speaks summary, then 'yes' confirms",
+        "utterances": [
+            "I need a hotel in Goa",
+            "from 12th to 15th December",
+            {"type": "slot_edit", "slot": "check_out", "value": "2026-12-16"},
+            "yes",
+        ],
+    },
+    "W_form_domain_switch_cab": {
+        "description": "Outcome W: flight -> actually book a cab marks pickup/dropoff inferred and pickup_time active",
+        "utterances": [
+            "flight from Delhi to Mumbai tomorrow",
+            "actually book a cab",
+        ],
+    },
+    "X_form_hindi_flow": {
+        "description": "Outcome X: Hindi flow emits Hindi labels, title, and progress",
+        "utterances": [
+            "मुझे गोवा में होटल चाहिए",
+            "20 दिसंबर से 23 दिसंबर तक",
+        ],
+    },
+    "Y_form_invalid_edit_checkout": {
+        "description": "Outcome Y: invalid slot_edit check_out before check_in produces form_error and keeps state",
+        "utterances": [
+            "I need a hotel in Goa",
+            "from 12th to 15th December",
+            {"type": "slot_edit", "slot": "check_out", "value": "2026-12-10"},
+        ],
+    },
 }
 
 
 def replay_utterances(
-    utterances: Sequence[str],
+    utterances: Sequence[Any],
     session_id: str = "replay_session",
     verbose: bool = True,
     today: Optional[date] = date(2026, 12, 11),
 ) -> List[Dict[str, Any]]:
-    """Run utterances through IntentSlotExtractor -> ConversationState -> DialogueManager."""
+    """Run utterances or form slot_edit actions through Extractor/Validator -> ConversationState -> DialogueManager -> form_payload."""
     state = ConversationState(session_id=session_id)
     results: List[Dict[str, Any]] = []
 
-    for idx, text in enumerate(utterances, start=1):
-        extraction: ExtractionResult = IntentSlotExtractor.extract(text, state=state, today=today)
-        update_result: StateUpdateResult = state.apply_extraction(extraction, today=today)
-        err_list = [
-            f"{e.slot}={e.value!r} ({e.reason})"
-            for e in state.validation_errors[-3:]
-        ]
-        conflict_list = [
-            f"{c.conflict_type}:{c.slot}({c.existing_value!r} vs {c.incoming_value!r})"
-            for c in state.conflicts
-        ]
-        decision: DialogueDecision = DialogueManager.decide(state, today=today)
+    for idx, step in enumerate(utterances, start=1):
+        eff_today = today or date(2026, 12, 11)
+        form_error: Optional[Dict[str, Any]] = None
+        extraction: Optional[ExtractionResult] = None
+        update_result: Optional[StateUpdateResult] = None
+        err_list: List[str] = []
+        conflict_list: List[str] = []
+
+        if isinstance(step, dict) and step.get("type") == "slot_edit":
+            text = f"[slot_edit {step.get('slot')}={step.get('value')!r}]"
+            slot_name = step.get("slot")
+            raw_val = step.get("value")
+            btype = state.booking_type or ""
+            lang = state.language if state.language in ("eng", "hin", "spa") else "eng"
+            schema = BOOKING_SLOT_SCHEMAS.get(btype, {})
+            valid_slots = set(schema.get("required", []) + schema.get("optional", []))
+            if not btype or slot_name not in valid_slots:
+                form_error = {"type": "form_error", "slot": slot_name, "code": "unknown_slot", "message": localized_error_message("unknown_slot", lang)}
+            else:
+                snap_slots = dict(state.slots)
+                snap_statuses = dict(state.slot_statuses)
+                snap_confirmed = set(state.confirmed_slots)
+                snap_derived = set(state.derived_slots)
+                snap_summary = state.summary_presented_turn
+                state.validation_errors.clear()
+                ok = state.update_slot(
+                    str(slot_name), raw_val, confirmed=True, verified=True, confidence=1.0, is_correction=True, today=eff_today, run_derive=True
+                )
+                if not ok:
+                    verr = state.validation_errors[-1] if state.validation_errors else None
+                    code = (verr.code if verr else None) or "invalid_value"
+                    state.slots = snap_slots
+                    state.slot_statuses = snap_statuses
+                    state.confirmed_slots = snap_confirmed
+                    state.derived_slots = snap_derived
+                    state.summary_presented_turn = snap_summary
+                    state.validation_errors.clear()
+                    form_error = {"type": "form_error", "slot": slot_name, "code": code, "message": localized_error_message(code, lang, verr.reason if verr else None)}
+                else:
+                    if state.active_intent == "confirming":
+                        state.active_intent = "booking"
+                    state.turn_counter += 1
+                    state.summary_presented_turn = None
+                    state.last_turn_had_progress = True
+                    state.last_update_result = None
+            decision = DialogueManager.decide(state, today=eff_today)
+            if decision.mode != "verbatim":
+                decision.mode = "verbatim"
+        else:
+            text = str(step)
+            extraction = IntentSlotExtractor.extract(text, state=state, today=eff_today)
+            update_result = state.apply_extraction(extraction, today=eff_today)
+            err_list = [
+                f"{e.slot}={e.value!r} ({e.reason})"
+                for e in state.validation_errors[-3:]
+            ]
+            conflict_list = [
+                f"{c.conflict_type}:{c.slot}({c.existing_value!r} vs {c.incoming_value!r})"
+                for c in state.conflicts
+            ]
+            decision = DialogueManager.decide(state, today=eff_today)
+
+        f_state = form_payload(state, lang=state.language, today=eff_today)
 
         record = {
             "turn": idx,
@@ -169,25 +265,51 @@ def replay_utterances(
             "update_result": update_result,
             "state_snapshot": state.to_dict(),
             "decision": decision,
+            "form_state": f_state,
+            "form_error": form_error,
         }
         results.append(record)
 
         if verbose:
-            extracted_pairs = [(u.slot, u.value) for u in extraction.slot_updates]
-            applied_pairs = list(update_result.applied_slots.items())
             print(f"  Turn {idx}: {text!r}")
-            print(
-                f"    extracted: intent={extraction.intent}, lang={extraction.language}, "
-                f"booking_type={extraction.booking_type}, slot_updates={extracted_pairs}"
-            )
-            print(
-                f"    state:     booking_type={state.booking_type}, applied={applied_pairs}, "
-                f"collected={state.get_collected_slots()}, missing={state.get_missing_slots()}"
-            )
+            if extraction is not None and update_result is not None:
+                extracted_pairs = [(u.slot, u.value) for u in extraction.slot_updates]
+                applied_pairs = list(update_result.applied_slots.items())
+                print(
+                    f"    extracted: intent={extraction.intent}, lang={extraction.language}, "
+                    f"booking_type={extraction.booking_type}, slot_updates={extracted_pairs}"
+                )
+                print(
+                    f"    state:     booking_type={state.booking_type}, applied={applied_pairs}, "
+                    f"collected={state.get_collected_slots()}, missing={state.get_missing_slots()}"
+                )
+            else:
+                print(
+                    f"    state:     booking_type={state.booking_type}, "
+                    f"collected={state.get_collected_slots()}, missing={state.get_missing_slots()}"
+                )
+            if form_error:
+                print(f"    form_err:  {form_error}")
             if err_list:
                 print(f"    val_errs:  {err_list}")
             if conflict_list:
                 print(f"    conflicts: {conflict_list}")
+            if f_state:
+                f_summary = [
+                    f"{f['slot']}[{f['label']}]={f['value']!r}({f['status']}"
+                    + (",derived" if f["derived"] else "")
+                    + (",ACTIVE" if f["active"] else "")
+                    + ")"
+                    for f in f_state["fields"]
+                    if f["value"] is not None or f["active"]
+                ]
+                print(
+                    f"    form_state: title={f_state['title']!r} seq={f_state['seq']} "
+                    f"progress={f_state['progress']['done']}/{f_state['progress']['total']} "
+                    f"complete={f_state['complete']} | fields={f_summary}"
+                )
+            else:
+                print("    form_state: None")
             print(
                 f"    decision:  action={decision.action}, target_slot={decision.target_slot}, "
                 f"question={decision.question!r}"
