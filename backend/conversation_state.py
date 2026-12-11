@@ -102,6 +102,8 @@ class ConversationState:
     consecutive_offscript_turns: int = 0
     last_user_text: str = ""
     last_turn_had_progress: bool = False
+    form_seq: int = 0
+    last_slot_errors: Dict[str, str] = field(default_factory=dict)
     archived_bookings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _last_transcript_norm: str = ""
     _last_transcript_ts: float = 0.0
@@ -180,6 +182,7 @@ class ConversationState:
         self.ask_counts.clear()
         self.conflict_ask_counts.clear()
         self.skip_reask_increment = False
+        self.last_slot_errors.clear()
         self.summary_presented_turn = None
         self.pending_transfer_notice = (
             {"from_type": old_type, "to_type": normalized, "slots": transferred}
@@ -347,6 +350,7 @@ class ConversationState:
 
         self.slots[slot] = clean_val
         self.derived_slots.discard(slot)
+        self.last_slot_errors.pop(slot, None)
         self.ask_counts.pop(slot, None)
         if not any(c.slot == slot for c in self.conflicts):
             self.conflict_ask_counts.pop(slot, None)
@@ -371,6 +375,40 @@ class ConversationState:
     ) -> None:
         for slot, value in updates.items():
             self.update_slot(slot, value, confirmed=confirmed, is_correction=is_correction, today=today)
+
+    def clear_slot(self, slot: str) -> bool:
+        """Clear a non-derived slot and re-derive dependent hotel slots."""
+        if slot in self.derived_slots:
+            return False
+        existed = slot in self.slots
+        self.slots.pop(slot, None)
+        self.confirmed_slots.discard(slot)
+        self.slot_statuses.pop(slot, None)
+        self.last_slot_errors.pop(slot, None)
+        self.conflicts = [c for c in self.conflicts if c.slot != slot]
+        self.summary_presented_turn = None
+        if self.booking_type == "hotel" and slot == "check_in":
+            if "check_out" in self.derived_slots:
+                self.slots.pop("check_out", None)
+                self.slot_statuses.pop("check_out", None)
+                self.derived_slots.discard("check_out")
+            if "nights" in self.derived_slots:
+                self.slots.pop("nights", None)
+                self.slot_statuses.pop("nights", None)
+                self.derived_slots.discard("nights")
+        elif self.booking_type == "hotel" and slot == "check_out":
+            if "nights" in self.derived_slots:
+                self.slots.pop("nights", None)
+                self.slot_statuses.pop("nights", None)
+                self.derived_slots.discard("nights")
+        elif self.booking_type == "hotel" and slot == "nights":
+            if "check_out" in self.derived_slots:
+                self.slots.pop("check_out", None)
+                self.slot_statuses.pop("check_out", None)
+                self.derived_slots.discard("check_out")
+        if existed:
+            self.derive_slots(changed_slots={slot})
+        return True
 
     def confirm_slot(self, slot: str) -> bool:
         if slot in self.slots and self.slots[slot] not in (None, ""):
@@ -451,6 +489,7 @@ class ConversationState:
         self.consecutive_offscript_turns = 0
         self.last_user_text = ""
         self.last_turn_had_progress = False
+        self.last_slot_errors.clear()
         self.archived_bookings.clear()
         self._last_transcript_norm = ""
         self._last_transcript_ts = 0.0
@@ -461,6 +500,7 @@ class ConversationState:
         self.last_extraction = extraction
         self.language = extraction.language
         self.validation_errors = []
+        self.last_slot_errors.clear()
         self.last_derived_slots = {}
         prior_corrections_count = len(self.correction_history)
         eff_today = today if today is not None else today_for(self)
@@ -620,6 +660,9 @@ class ConversationState:
 
         if self.booking_type and self.is_ready_to_confirm() and can_confirm_booking:
             self.active_intent = "confirming"
+
+        for verr in self.validation_errors:
+            self.last_slot_errors[verr.slot] = verr.code or verr.reason
 
         preserved_slots = {
             k: v for k, v in before_slots.items() if k not in applied_slots and self.slots.get(k) == v
