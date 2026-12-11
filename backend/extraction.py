@@ -8,11 +8,13 @@ strict protection against overwriting slots with null or unverified values.
 
 from __future__ import annotations
 
+from datetime import date
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
+from backend.dates import resolve_date, today_for
 from backend.text_utils import detect_language_from_text
 
 if TYPE_CHECKING:
@@ -277,6 +279,7 @@ class IntentSlotExtractor:
         text: str,
         state: Optional["ConversationState"] = None,
         language: Optional[str] = None,
+        today: Optional[date] = None,
     ) -> ExtractionResult:
         """Extract and validate intent, language, booking type, slots, and corrections."""
         raw = (text or "").strip()
@@ -288,6 +291,7 @@ class IntentSlotExtractor:
         if not raw:
             return ExtractionResult(intent="unknown", language=detected_lang, confidence=0.0)
 
+        eff_today = today if today is not None else today_for(state)
         lower = raw.lower()
         words = set(re.findall(r"[\w\u0900-\u097F]+", lower))
 
@@ -310,6 +314,7 @@ class IntentSlotExtractor:
             is_correction=is_correction,
             is_confirmation=is_confirmation,
             is_canceling=is_canceling,
+            today=eff_today,
         )
 
         # Validate updates and ensure null/unverified entries are excluded
@@ -413,9 +418,12 @@ class IntentSlotExtractor:
         is_correction: bool,
         is_confirmation: bool,
         is_canceling: bool,
+        today: Optional[date] = None,
     ) -> List[ExtractedSlotUpdate]:
         if is_canceling:
             return []
+
+        eff_today = today if today is not None else today_for(state)
 
         updates: Dict[str, ExtractedSlotUpdate] = {}
         origin_key = "pickup" if booking_type == "cab" else "origin"
@@ -634,37 +642,33 @@ class IntentSlotExtractor:
                         _add(dest_key, d_val, 0.9)
 
         # ---- B. Date & Time Extraction (EN / HI / ES) ----
-        m_time = re.search(r"\b(?:at\s+|a\s+las\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)|a\s+las\s+\d{1,2}(?::\d{2})?)\b", lower)
-        m_hi_time = re.search(r"(\d{1,2}(?::\d{2})?\s*बजे)", raw)
-        m_iso_date = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", lower)
-        m_month_date = re.search(
-            r"\b((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:st|nd|rd|th)?|"
-            r"\d{1,2}(?:st|nd|rd|th)?\s+(?:de\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)[a-z]*)\b",
-            lower,
-        )
-        m_rel_date = re.search(
-            r"(?:^|\b|\s)(today|tomorrow|tonight|now|immediately|"
-            r"next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
-            r"pasado\s+mañana|mañana|hoy|ahora|"
-            r"(?:el\s+)?(?:lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo)|"
-            r"परसों|कल|आज|अभी|तुरंत|kal|aaj|parso|सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार)(?:\b|\s|$)",
-            lower,
-        )
-
-        date_parts: List[str] = []
-        if m_iso_date:
-            date_parts.append(m_iso_date.group(1))
-        elif m_month_date:
-            date_parts.append(m_month_date.group(1))
-        elif m_rel_date:
-            date_parts.append(m_rel_date.group(1).strip())
-        if m_time:
-            date_parts.append(m_time.group(1).strip())
-        elif m_hi_time:
-            date_parts.append(m_hi_time.group(1).strip())
-
-        if date_parts:
-            _add(date_key, " ".join(date_parts), 0.92, corr=is_correction)
+        if date_key == "pickup_time":
+            m_time = re.search(
+                r"\b(?:at\s+|a\s+las\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)|a\s+las\s+\d{1,2}(?::\d{2})?)\b",
+                lower,
+            )
+            m_hi_time = re.search(r"(\d{1,2}(?::\d{2})?\s*बजे)", raw)
+            m_iso_date = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", lower)
+            m_rel_time = re.search(
+                r"(?:^|\b|\s)(today|tomorrow|tonight|now|immediately|"
+                r"mañana|hoy|ahora|परसों|कल|आज|अभी|तुरंत|kal|aaj|parso)(?:\b|\s|$)",
+                lower,
+            )
+            time_parts: List[str] = []
+            if m_iso_date:
+                time_parts.append(m_iso_date.group(1))
+            elif m_rel_time:
+                time_parts.append(m_rel_time.group(1).strip())
+            if m_time:
+                time_parts.append(m_time.group(1).strip())
+            elif m_hi_time:
+                time_parts.append(m_hi_time.group(1).strip())
+            if time_parts:
+                _add(date_key, " ".join(time_parts), 0.92, corr=is_correction)
+        else:
+            iso_date = resolve_date(raw, today=eff_today, lang=lang)
+            if iso_date:
+                _add(date_key, iso_date, 0.92, corr=is_correction)
 
         # ---- C. Nights (Hotel) ----
         m_nights = re.search(

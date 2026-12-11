@@ -1,3 +1,4 @@
+from datetime import timedelta
 from pathlib import Path
 import sys
 
@@ -8,6 +9,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.conversation_state import ConversationState  # noqa: E402
+from backend.dates import today_for  # noqa: E402
 from backend.dialogue_manager import DialogueManager  # noqa: E402
 import backend.final as final  # noqa: E402
 
@@ -80,14 +82,15 @@ def test_dialogue_manager_single_question_progression_all_booking_types():
 
 def test_dialogue_manager_intent_change_preserves_relevant_and_archived_state():
     st = ConversationState(session_id="dm_switch")
+    tomorrow_iso = (today_for(st) + timedelta(days=1)).isoformat()
     st.process_user_utterance("Book a flight from Delhi to Mumbai tomorrow")
-    assert st.slots == {"origin": "Delhi", "destination": "Mumbai", "date": "tomorrow"}
+    assert st.slots == {"origin": "Delhi", "destination": "Mumbai", "date": tomorrow_iso}
 
     # Switch intent to hotel -> preserves compatible destination->city and date->check_in
     st.process_user_utterance("Actually book a hotel instead")
     assert st.booking_type == "hotel"
     assert st.slots["city"] == "Mumbai"
-    assert st.slots["check_in"] == "tomorrow"
+    assert st.slots["check_in"] == tomorrow_iso
     d_hotel = DialogueManager.decide(st)
     assert d_hotel.action == "ask_slot"
     assert d_hotel.target_slot == "nights"  # only asks missing mandatory slot
@@ -97,7 +100,7 @@ def test_dialogue_manager_intent_change_preserves_relevant_and_archived_state():
     assert st.booking_type == "flight"
     assert st.slots["origin"] == "Delhi"
     assert st.slots["destination"] == "Mumbai"
-    assert st.slots["date"] == "tomorrow"
+    assert st.slots["date"] == tomorrow_iso
     d_flight = DialogueManager.decide(st)
     assert d_flight.is_complete is True
 

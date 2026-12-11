@@ -1,3 +1,4 @@
+from datetime import timedelta
 from pathlib import Path
 import sys
 
@@ -8,6 +9,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.conversation_state import ConversationState, Session, SessionManager  # noqa: E402
+from backend.dates import today_for  # noqa: E402
 import backend.final as final  # noqa: E402
 
 
@@ -20,7 +22,7 @@ def test_supported_booking_types_missing_collected_confirmed():
     assert flight.get_collected_slots() == {
         "origin": "Delhi",
         "destination": "Mumbai",
-        "date": "tomorrow",
+        "date": (today_for(flight) + timedelta(days=1)).isoformat(),
     }
     assert flight.get_missing_slots() == []
     flight.process_user_utterance("Yes, confirm")
@@ -78,7 +80,11 @@ def test_session_isolation_and_independent_history():
 
     # State persists independently even if LLM history is cleared or truncated
     s1.history.clear()
-    assert s1.state.get_collected_slots() == {"origin": "Delhi", "destination": "Goa", "date": "tomorrow"}
+    assert s1.state.get_collected_slots() == {
+        "origin": "Delhi",
+        "destination": "Goa",
+        "date": (today_for(s1) + timedelta(days=1)).isoformat(),
+    }
 
     # Full Session clear resets both
     s1.clear()
@@ -137,7 +143,7 @@ def test_incremental_multiturn_extraction():
 
     # Turn 4: date + optional passenger count
     res4 = state.extract_and_update("tomorrow for 2 passengers")
-    assert res4.slots == {"date": "tomorrow", "passengers": 2}
+    assert res4.slots == {"date": (today_for(state) + timedelta(days=1)).isoformat(), "passengers": 2}
     assert state.get_missing_slots() == []
     assert state.is_ready_to_confirm() is True
 
@@ -151,7 +157,7 @@ def test_multilingual_extraction_hindi_and_spanish():
     assert hi_res.booking_type == "flight"
     assert hi_res.slots["origin"] == "दिल्ली"
     assert hi_res.slots["destination"] == "मुंबई"
-    assert hi_res.slots["date"] == "कल"
+    assert hi_res.slots["date"] == (today_for(hi_state) + timedelta(days=1)).isoformat()
 
     # Hindi hotel + nights
     hi_hotel = ConversationState(session_id="hi_2")
@@ -169,7 +175,7 @@ def test_multilingual_extraction_hindi_and_spanish():
     assert es_res.booking_type == "flight"
     assert es_res.slots["origin"] == "Madrid"
     assert es_res.slots["destination"] == "Barcelona"
-    assert es_res.slots["date"] == "mañana"
+    assert es_res.slots["date"] == (today_for(es_state) + timedelta(days=1)).isoformat()
 
     # Spanish correction
     es_corr = es_state.extract_and_update("No, mejor a Sevilla")
@@ -251,11 +257,12 @@ def test_inferred_vs_confirmed_conflicts_and_unrelated_preservation():
     state = ConversationState(session_id="conf_1")
 
     # Turn 1: Extracted values start as 'inferred' (not confirmed)
+    tomorrow_iso = (today_for(state) + timedelta(days=1)).isoformat()
     state.extract_and_update("Book a flight from Delhi to Mumbai tomorrow")
     assert state.get_inferred_slots() == {
         "origin": "Delhi",
         "destination": "Mumbai",
-        "date": "tomorrow",
+        "date": tomorrow_iso,
     }
     assert state.get_confirmed_slots() == {}
 
@@ -263,7 +270,7 @@ def test_inferred_vs_confirmed_conflicts_and_unrelated_preservation():
     state.extract_and_update("Yes, confirm")
     assert state.get_inferred_slots() == {}
     assert state.get_confirmed_slots() == {
-        "date": "tomorrow",
+        "date": tomorrow_iso,
         "destination": "Mumbai",
         "origin": "Delhi",
     }
@@ -273,13 +280,13 @@ def test_inferred_vs_confirmed_conflicts_and_unrelated_preservation():
     assert state.slots["destination"] == "Mumbai"
     assert any(c.conflict_type == "confirmed_slot_conflict" and c.slot == "destination" for c in state.conflicts)
     assert state.last_update_result.preserved_slots["origin"] == "Delhi"
-    assert state.last_update_result.preserved_slots["date"] == "tomorrow"
+    assert state.last_update_result.preserved_slots["date"] == tomorrow_iso
 
     # Turn 4: Explicit correction -> updates destination to 'inferred', clears conflict, preserves unrelated confirmed slots
     state.extract_and_update("Actually change destination to Pune")
     assert state.slots["destination"] == "Pune"
     assert "destination" in state.get_inferred_slots()
-    assert state.get_confirmed_slots() == {"date": "tomorrow", "origin": "Delhi"}
+    assert state.get_confirmed_slots() == {"date": tomorrow_iso, "origin": "Delhi"}
     assert state.conflicts == []
 
     # Turn 5: Cross-slot conflict (origin == destination)
@@ -314,7 +321,11 @@ def test_non_place_noise_rejected_and_location_changes_resolved():
 
     # Provide real route
     st.process_user_utterance("from Delhi to Mumbai tomorrow")
-    assert st.slots == {"origin": "Delhi", "destination": "Mumbai", "date": "tomorrow"}
+    assert st.slots == {
+        "origin": "Delhi",
+        "destination": "Mumbai",
+        "date": (today_for(st) + timedelta(days=1)).isoformat(),
+    }
 
     # "change from Delhi to Bangalore" must update origin -> Bangalore, keeping destination -> Mumbai
     res_change_origin = st.extract_and_update("change from Delhi to Bangalore")

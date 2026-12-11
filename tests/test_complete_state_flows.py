@@ -2,6 +2,7 @@ import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
+from datetime import timedelta
 from pathlib import Path
 import sys
 
@@ -12,6 +13,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.conversation_state import ConversationState  # noqa: E402
+from backend.dates import today_for  # noqa: E402
 from backend.dialogue_manager import DialogueManager  # noqa: E402
 import backend.final as final  # noqa: E402
 from backend.text_utils import detect_language_from_text  # noqa: E402
@@ -97,25 +99,27 @@ def test_3_switching_between_booking_intents_preserves_state():
     st.process_user_utterance("Book a flight from Delhi to Mumbai tomorrow")
 
     # Switch to hotel -> carries Mumbai -> city, tomorrow -> check_in; archives origin=Delhi
+    tomorrow_iso = (today_for(st) + timedelta(days=1)).isoformat()
     st.process_user_utterance("Actually reserve a hotel instead")
     assert st.booking_type == "hotel"
     assert st.slots["city"] == "Mumbai"
-    assert st.slots["check_in"] == "tomorrow"
+    assert st.slots["check_in"] == tomorrow_iso
     st.process_user_utterance("2 nights")
     assert DialogueManager.decide(st).is_complete is True
 
-    # Switch to cab -> carries Mumbai -> dropoff, tomorrow -> pickup_time
+    # Switch to cab -> carries Mumbai -> dropoff, tomorrow ISO -> pickup_time
+    assert st.slots["check_in"] == tomorrow_iso
     st.process_user_utterance("Book a cab instead")
     assert st.booking_type == "cab"
     assert st.slots["dropoff"] == "Mumbai"
-    assert st.slots["pickup_time"] == "tomorrow"
+    assert st.slots["pickup_time"] == tomorrow_iso
 
     # Switch back to flight -> restores archived origin=Delhi
     st.process_user_utterance("Switch back to flight")
     assert st.booking_type == "flight"
     assert st.slots["origin"] == "Delhi"
     assert st.slots["destination"] == "Mumbai"
-    assert st.slots["date"] == "tomorrow"
+    assert st.slots["date"] == tomorrow_iso
     assert DialogueManager.decide(st).is_complete is True
 
 
@@ -136,7 +140,7 @@ def test_4_english_hindi_and_spanish_multiturn_conversations():
     assert hi.slots["destination"] == "Mumbai"
     hi.process_user_utterance("कल")
     assert hi.language == "hin"
-    assert hi.slots["date"] == "कल"
+    assert hi.slots["date"] == (today_for(hi) + timedelta(days=1)).isoformat()
     hi.process_user_utterance("हाँ")
     d_hi = DialogueManager.decide(hi)
     assert d_hi.action == "complete_booking"
@@ -325,6 +329,8 @@ def test_8_multiple_simultaneous_user_sessions(monkeypatch):
     s_b = final.session_manager.get_session("user_beta").state
     s_c = final.session_manager.get_session("user_gamma").state
 
-    assert s_a.booking_type == "flight" and s_a.slots == {"origin": "Delhi", "destination": "Pune", "date": "tomorrow"}
-    assert s_b.booking_type == "hotel" and s_b.language == "hin" and s_b.slots == {"city": "जयपुर", "nights": 2, "check_in": "कल"}
+    tomorrow_a = (today_for(s_a) + timedelta(days=1)).isoformat()
+    tomorrow_b = (today_for(s_b) + timedelta(days=1)).isoformat()
+    assert s_a.booking_type == "flight" and s_a.slots == {"origin": "Delhi", "destination": "Pune", "date": tomorrow_a}
+    assert s_b.booking_type == "hotel" and s_b.language == "hin" and s_b.slots == {"city": "जयपुर", "nights": 2, "check_in": tomorrow_b}
     assert s_c.booking_type == "cab" and s_c.language == "spa" and s_c.slots == {"dropoff": "Atocha", "pickup_time": "ahora"}

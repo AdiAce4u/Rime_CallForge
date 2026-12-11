@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import date
 import asyncio
 import re
 import threading
@@ -15,6 +16,7 @@ from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set
 import weakref
 
 from backend.config import MAX_HISTORY_MESSAGES
+from backend.dates import DEFAULT_TIMEZONE, today_for, validate_timezone
 from backend.extraction import (
     BOOKING_SLOT_SCHEMAS,
     ExtractionResult,
@@ -49,6 +51,7 @@ class ConversationState:
     session_id: str
     active_intent: str = "idle"
     language: str = "eng"
+    tz: str = DEFAULT_TIMEZONE
     booking_type: Optional[str] = None
     slots: Dict[str, Any] = field(default_factory=dict)
     slot_statuses: Dict[str, SlotStatus] = field(default_factory=dict)
@@ -146,6 +149,7 @@ class ConversationState:
         verified: bool = True,
         confidence: float = 1.0,
         is_correction: bool = False,
+        today: Optional[date] = None,
     ) -> bool:
         """
         Validate and update a single slot value.
@@ -155,12 +159,23 @@ class ConversationState:
         - Downgrades confirmation to 'inferred' when a previously confirmed value is corrected.
         """
         if not verified or confidence < 0.5:
-            self.validation_errors.append(ValidationIssue(slot=slot, value=value, reason="Unverified or low-confidence value."))
+            self.validation_errors.append(
+                ValidationIssue(slot=slot, value=value, reason="Unverified or low-confidence value.", code="unverified")
+            )
             return False
 
-        is_valid, clean_val, err_reason = SlotValidator.validate_slot(slot, value, booking_type=self.booking_type)
+        eff_today = today if today is not None else today_for(self)
+        is_valid, clean_val, err_reason, err_code = SlotValidator.validate_slot_detailed(
+            slot,
+            value,
+            booking_type=self.booking_type,
+            today=eff_today,
+            language=self.language,
+        )
         if not is_valid:
-            self.validation_errors.append(ValidationIssue(slot=slot, value=value, reason=err_reason or "Invalid value."))
+            self.validation_errors.append(
+                ValidationIssue(slot=slot, value=value, reason=err_reason or "Invalid value.", code=err_code)
+            )
             return False
 
         prev_val = self.slots.get(slot)
@@ -212,9 +227,15 @@ class ConversationState:
                 self.slot_statuses[slot] = "inferred"
         return True
 
-    def update_slots(self, updates: Dict[str, Any], confirmed: bool = False, is_correction: bool = False) -> None:
+    def update_slots(
+        self,
+        updates: Dict[str, Any],
+        confirmed: bool = False,
+        is_correction: bool = False,
+        today: Optional[date] = None,
+    ) -> None:
         for slot, value in updates.items():
-            self.update_slot(slot, value, confirmed=confirmed, is_correction=is_correction)
+            self.update_slot(slot, value, confirmed=confirmed, is_correction=is_correction, today=today)
 
     def confirm_slot(self, slot: str) -> bool:
         if slot in self.slots and self.slots[slot] not in (None, ""):
@@ -273,12 +294,13 @@ class ConversationState:
         self._last_transcript_norm = ""
         self._last_transcript_ts = 0.0
 
-    def apply_extraction(self, extraction: ExtractionResult) -> StateUpdateResult:
+    def apply_extraction(self, extraction: ExtractionResult, today: Optional[date] = None) -> StateUpdateResult:
         """Merge a validated ExtractionResult into ConversationState and return StateUpdateResult."""
         self.last_extraction = extraction
         self.language = extraction.language
         self.validation_errors = []
         prior_corrections_count = len(self.correction_history)
+        eff_today = today if today is not None else today_for(self)
 
         if extraction.intent == "canceling":
             self.reset()
@@ -321,6 +343,7 @@ class ConversationState:
                 verified=upd.verified,
                 confidence=upd.confidence,
                 is_correction=bool(extraction.is_correction or upd.is_correction),
+                today=eff_today,
             )
             if updated:
                 applied_slots[upd.slot] = self.slots[upd.slot]
@@ -364,6 +387,7 @@ class ConversationState:
         text: str,
         language: Optional[str] = None,
         dedup_window_sec: float = 2.5,
+        today: Optional[date] = None,
     ) -> ExtractionResult:
         """
         Run extraction, prevent duplicate transcript reprocessing within dedup_window_sec,
@@ -388,8 +412,9 @@ class ConversationState:
         self._last_transcript_norm = norm
         self._last_transcript_ts = now
 
-        extraction = IntentSlotExtractor.extract(raw, state=self, language=language)
-        self.apply_extraction(extraction)
+        eff_today = today if today is not None else today_for(self)
+        extraction = IntentSlotExtractor.extract(raw, state=self, language=language, today=eff_today)
+        self.apply_extraction(extraction, today=eff_today)
         return extraction
 
     def process_user_utterance(
@@ -397,11 +422,12 @@ class ConversationState:
         text: str,
         language: Optional[str] = None,
         dedup_window_sec: float = 2.5,
+        today: Optional[date] = None,
     ) -> Dict[str, Any]:
         """Extract intent/slots from text, validate/merge state, and return serialized state dict."""
         if not (text or "").strip():
             return self.to_dict()
-        self.extract_and_update(text, language=language, dedup_window_sec=dedup_window_sec)
+        self.extract_and_update(text, language=language, dedup_window_sec=dedup_window_sec, today=today)
         return self.to_dict()
 
     def to_dict(self) -> Dict[str, Any]:
@@ -454,6 +480,7 @@ class Session:
     """Isolated per-user session holding independent ConversationState and LLM history."""
 
     session_id: str
+    tz: str = DEFAULT_TIMEZONE
     state: ConversationState = field(init=False)
     history: List[Dict[str, str]] = field(default_factory=list)
     _sync_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
@@ -462,7 +489,15 @@ class Session:
     )
 
     def __post_init__(self) -> None:
-        self.state = ConversationState(session_id=self.session_id)
+        self.tz = validate_timezone(self.tz)
+        self.state = ConversationState(session_id=self.session_id, tz=self.tz)
+
+    def set_timezone(self, tz_name: Optional[str]) -> str:
+        """Validate and update the session's timezone (falls back to DEFAULT_TIMEZONE if invalid)."""
+        validated = validate_timezone(tz_name)
+        self.tz = validated
+        self.state.tz = validated
+        return validated
 
     @asynccontextmanager
     async def async_lock(self) -> AsyncIterator[None]:

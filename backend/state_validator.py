@@ -13,37 +13,19 @@ Provides:
 
 from __future__ import annotations
 
-import calendar
 from datetime import date, datetime
 import re
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
+from backend.dates import resolve_date, today_for
 from backend.extraction import BOOKING_SLOT_SCHEMAS
 
-_MONTH_NUMBERS: Dict[str, int] = {
-    "jan": 1, "january": 1, "enero": 1,
-    "feb": 2, "february": 2, "febrero": 2,
-    "mar": 3, "march": 3, "marzo": 3,
-    "apr": 4, "april": 4, "abril": 4,
-    "may": 5, "mayo": 5,
-    "jun": 6, "june": 6, "junio": 6,
-    "jul": 7, "july": 7, "julio": 7,
-    "aug": 8, "august": 8, "agosto": 8,
-    "sep": 9, "sept": 9, "september": 9, "septiembre": 9,
-    "oct": 10, "october": 10, "octubre": 10,
-    "nov": 11, "november": 11, "noviembre": 11,
-    "dec": 12, "december": 12, "diciembre": 12,
-}
-
-_RELATIVE_DATE_TOKENS = frozenset({
-    "today", "tomorrow", "tonight", "now", "immediately",
-    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-    "आज", "कल", "परसों", "अभी", "तुरंत", "aaj", "kal", "parso",
-    "सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार",
-    "hoy", "mañana", "pasado mañana", "ahora",
-    "lunes", "martes", "miércoles", "miercoles", "jueves", "viernes", "sábado", "sabado", "domingo",
+_TIME_RELATIVE_TOKENS = frozenset({
+    "now", "immediately", "today", "tomorrow", "tonight",
+    "अभी", "तुरंत", "आज", "कल", "aaj", "kal",
+    "ahora", "hoy", "mañana", "manana",
 })
 
 _ALLOWED_CLASSES: Dict[str, frozenset[str]] = {
@@ -63,6 +45,7 @@ class ValidationIssue(BaseModel):
     slot: str
     value: Any
     reason: str
+    code: Optional[str] = None
 
 
 class StateConflict(BaseModel):
@@ -93,34 +76,61 @@ class SlotValidator:
     """Validates booking slot values and detects cross-slot contradictions."""
 
     @classmethod
+    def validate_slot_detailed(
+        cls,
+        slot: str,
+        value: Any,
+        booking_type: Optional[str] = None,
+        today: Optional[date] = None,
+        language: str = "eng",
+    ) -> Tuple[bool, Any, Optional[str], Optional[str]]:
+        """Validate a single slot value. Returns (is_valid, normalized_value, error_reason, error_code)."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return False, None, "Value is empty or null.", "empty_value"
+
+        if booking_type and booking_type in BOOKING_SLOT_SCHEMAS:
+            schema = BOOKING_SLOT_SCHEMAS[booking_type]
+            if slot not in schema["required"] and slot not in schema["optional"]:
+                return False, None, f"Slot '{slot}' is not valid for booking type '{booking_type}'.", "invalid_slot"
+
+        if slot in _LOCATION_SLOTS:
+            ok, val, reason = cls._validate_location(value)
+            return ok, val, reason, None if ok else "invalid_location"
+        if slot in _DATE_SLOTS:
+            eff_today = today if today is not None else today_for()
+            return cls._validate_date_or_time(
+                value,
+                today=eff_today,
+                language=language,
+                allow_time_only=(slot == "pickup_time"),
+            )
+        if slot in _PAX_SLOTS:
+            ok, val, reason = cls._validate_positive_int(value, min_val=1, max_val=20, label=slot)
+            return ok, val, reason, None if ok else "invalid_count"
+        if slot == "nights":
+            ok, val, reason = cls._validate_positive_int(value, min_val=1, max_val=90, label="nights")
+            return ok, val, reason, None if ok else "invalid_count"
+        if slot in _ALLOWED_CLASSES:
+            ok, val, reason = cls._validate_enum_field(slot, value, _ALLOWED_CLASSES[slot])
+            return ok, val, reason, None if ok else "invalid_enum"
+
+        clean_val = value.strip() if isinstance(value, str) else value
+        return True, clean_val, None, None
+
+    @classmethod
     def validate_slot(
         cls,
         slot: str,
         value: Any,
         booking_type: Optional[str] = None,
+        today: Optional[date] = None,
+        language: str = "eng",
     ) -> Tuple[bool, Any, Optional[str]]:
         """Validate a single slot value. Returns (is_valid, normalized_value, error_reason)."""
-        if value is None or (isinstance(value, str) and not value.strip()):
-            return False, None, "Value is empty or null."
-
-        if booking_type and booking_type in BOOKING_SLOT_SCHEMAS:
-            schema = BOOKING_SLOT_SCHEMAS[booking_type]
-            if slot not in schema["required"] and slot not in schema["optional"]:
-                return False, None, f"Slot '{slot}' is not valid for booking type '{booking_type}'."
-
-        if slot in _LOCATION_SLOTS:
-            return cls._validate_location(value)
-        if slot in _DATE_SLOTS:
-            return cls._validate_date_or_time(value)
-        if slot in _PAX_SLOTS:
-            return cls._validate_positive_int(value, min_val=1, max_val=20, label=slot)
-        if slot == "nights":
-            return cls._validate_positive_int(value, min_val=1, max_val=90, label="nights")
-        if slot in _ALLOWED_CLASSES:
-            return cls._validate_enum_field(slot, value, _ALLOWED_CLASSES[slot])
-
-        clean_val = value.strip() if isinstance(value, str) else value
-        return True, clean_val, None
+        ok, clean_val, reason, _code = cls.validate_slot_detailed(
+            slot, value, booking_type=booking_type, today=today, language=language
+        )
+        return ok, clean_val, reason
 
     @staticmethod
     def _validate_location(value: Any) -> Tuple[bool, Any, Optional[str]]:
@@ -155,65 +165,51 @@ class SlotValidator:
         return True, norm, None
 
     @classmethod
-    def _validate_date_or_time(cls, value: Any) -> Tuple[bool, Any, Optional[str]]:
+    def _validate_date_or_time(
+        cls,
+        value: Any,
+        today: Optional[date] = None,
+        language: str = "eng",
+        allow_time_only: bool = False,
+    ) -> Tuple[bool, Any, Optional[str], Optional[str]]:
         if not isinstance(value, str):
-            return False, None, "Date/time must be a string."
+            return False, None, "Date/time must be a string.", "invalid_date"
         raw = re.sub(r"\s+", " ", value.strip())
+        if not raw:
+            return False, None, "Date/time cannot be empty.", "invalid_date"
         lower = raw.lower()
+        eff_today = today if today is not None else today_for()
 
-        # 1. Validate explicit ISO date (YYYY-MM-DD)
-        m_iso = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", lower)
-        if m_iso:
-            iso_str = m_iso.group(1)
-            try:
-                parsed = datetime.strptime(iso_str, "%Y-%m-%d").date()
-            except ValueError:
-                return False, None, f"Invalid calendar date '{iso_str}'."
-            if parsed < date.today():
-                return False, None, f"Date '{iso_str}' cannot be in the past."
-            return True, raw, None
+        if allow_time_only:
+            m_ampm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lower)
+            if m_ampm:
+                hour = int(m_ampm.group(1))
+                minute = int(m_ampm.group(2) or 0)
+                if hour < 1 or hour > 12 or minute > 59:
+                    return False, None, f"Invalid 12-hour time '{m_ampm.group(0)}'.", "invalid_date"
+                return True, raw, None, None
 
-        # 2. Validate Month + Day or Day + Month (EN / ES)
-        m_md = re.search(
-            r"\b([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?\b|\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:de\s+)?([a-z]+)\b",
-            lower,
-        )
-        if m_md:
-            month_str = (m_md.group(1) or m_md.group(4) or "").lower()
-            day_str = m_md.group(2) or m_md.group(3)
-            if month_str in _MONTH_NUMBERS and day_str:
-                month_num = _MONTH_NUMBERS[month_str]
-                day_num = int(day_str)
-                max_days = calendar.monthrange(date.today().year if month_num != 2 else 2028, month_num)[1]
-                if day_num < 1 or day_num > max_days:
-                    return False, None, f"Invalid day '{day_num}' for month '{month_str}'."
-                return True, raw, None
+            m_24h = re.search(r"\b(\d{1,2}):(\d{2})\b", lower)
+            if m_24h:
+                hour = int(m_24h.group(1))
+                minute = int(m_24h.group(2))
+                if hour > 23 or minute > 59:
+                    return False, None, f"Invalid 24-hour time '{m_24h.group(0)}'.", "invalid_date"
+                return True, raw, None, None
 
-        # 3. Validate explicit time expressions
-        m_ampm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lower)
-        if m_ampm:
-            hour = int(m_ampm.group(1))
-            minute = int(m_ampm.group(2) or 0)
-            if hour < 1 or hour > 12 or minute > 59:
-                return False, None, f"Invalid 12-hour time '{m_ampm.group(0)}'."
-            return True, raw, None
+            if re.search(r"\d{1,2}\s*बजे", raw):
+                return True, raw, None, None
+            if lower in _TIME_RELATIVE_TOKENS or any(tok in lower for tok in _TIME_RELATIVE_TOKENS):
+                return True, raw, None, None
 
-        m_24h = re.search(r"\b(\d{1,2}):(\d{2})\b", lower)
-        if m_24h:
-            hour = int(m_24h.group(1))
-            minute = int(m_24h.group(2))
-            if hour > 23 or minute > 59:
-                return False, None, f"Invalid 24-hour time '{m_24h.group(0)}'."
-            return True, raw, None
+        iso = resolve_date(raw, today=eff_today, lang=language)
+        if iso is None:
+            return False, None, f"Unrecognized or invalid date/time '{raw}'.", "invalid_date"
 
-        # 4. Validate relative date/time phrases (EN / HI / ES)
-        cleaned_rel = re.sub(r"^(?:next|el)\s+", "", lower).strip()
-        if cleaned_rel in _RELATIVE_DATE_TOKENS or any(tok in lower for tok in _RELATIVE_DATE_TOKENS):
-            return True, raw, None
-        if re.search(r"\d{1,2}\s*बजे", raw):
-            return True, raw, None
-
-        return False, None, f"Unrecognized or invalid date/time '{raw}'."
+        parsed = date.fromisoformat(iso)
+        if parsed < eff_today:
+            return False, None, f"Date '{iso}' cannot be in the past.", "date_in_past"
+        return True, iso, None, None
 
     @classmethod
     def detect_cross_slot_conflicts(

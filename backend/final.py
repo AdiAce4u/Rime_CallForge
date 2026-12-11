@@ -66,6 +66,7 @@ from backend.config import (
     logger,
 )
 from backend.conversation_state import ConversationState, Session, SessionManager
+from backend.dates import today_for
 from backend.dialogue_manager import DialogueManager, build_response_messages
 from backend.logs import get_log_summary, record_log, service_logs
 from backend.text_utils import (
@@ -166,7 +167,7 @@ def _log_turn_diagnostics(transcript: str, state: ConversationState) -> None:
         else []
     )
     recent_errors = [
-        {"slot": e.slot, "value": e.value, "reason": e.reason}
+        {"slot": e.slot, "value": e.value, "code": e.code, "reason": e.reason}
         for e in state.validation_errors[-3:]
     ]
     logger.info(
@@ -363,7 +364,11 @@ async def voice_websocket_endpoint(websocket: WebSocket):
 
             system_prompt = load_system_prompt()
             lang_directive = build_language_directive(detected_key)
-            ws_session.state.process_user_utterance(user_text, language=detected_key)
+            ws_session.state.process_user_utterance(
+                user_text,
+                language=detected_key,
+                today=today_for(ws_session),
+            )
             _log_turn_diagnostics(user_text, ws_session.state)
             decision = DialogueManager.decide(ws_session.state)
             llm_messages = build_response_messages(
@@ -641,6 +646,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                     elif msg_type == "config":
                         if payload.get("voice"):
                             preferred_voice = payload["voice"]
+                        if payload.get("timezone"):
+                            ws_session.set_timezone(payload["timezone"])
                     elif msg_type == "playback_state":
                         client_agent_playing = bool(payload.get("playing", False))
                     elif msg_type in ("barge_in", "interrupt"):
@@ -819,7 +826,11 @@ async def handle_concierge_chat(req: ChatRequest):
         speaker = profile["speaker"]
         rime_lang = profile["lang"]
 
-        session.state.process_user_utterance(user_text, language=detected_key)
+        session.state.process_user_utterance(
+            user_text,
+            language=detected_key,
+            today=today_for(session),
+        )
         _log_turn_diagnostics(user_text, session.state)
         decision = DialogueManager.decide(session.state)
         conversation = build_response_messages(
@@ -906,7 +917,11 @@ async def handle_audio_turn(
         speaker = profile["speaker"]
         rime_lang = profile["lang"]
 
-        session.state.process_user_utterance(user_transcript, language=detected_key)
+        session.state.process_user_utterance(
+            user_transcript,
+            language=detected_key,
+            today=today_for(session),
+        )
         _log_turn_diagnostics(user_transcript, session.state)
         decision = DialogueManager.decide(session.state)
         conversation = build_response_messages(
