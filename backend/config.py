@@ -44,6 +44,16 @@ DEEPGRAM_MODEL = os.getenv("DEEPGRAM_MODEL", "nova-3")
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "none")
+GROQ_REASONING_FORMAT = os.getenv("GROQ_REASONING_FORMAT", "hidden")
+GROQ_TEMPERATURE = float(os.getenv("GROQ_TEMPERATURE", "0.5"))
+GROQ_MAX_TOKENS_BY_LANG: Dict[str, int] = {
+    "eng": int(os.getenv("GROQ_MAX_TOKENS_ENG", "120")),
+    "spa": int(os.getenv("GROQ_MAX_TOKENS_SPA", "160")),
+    "hin": int(os.getenv("GROQ_MAX_TOKENS_HIN", "280")),
+}
+GROQ_FIRST_TOKEN_TIMEOUT_SEC = float(os.getenv("GROQ_FIRST_TOKEN_TIMEOUT_SEC", "4.0"))
+GROQ_TOTAL_TIMEOUT_SEC = float(os.getenv("GROQ_TOTAL_TIMEOUT_SEC", "8.0"))
 
 RIME_API_KEY = os.getenv("RIME_API_KEY", "")
 RIME_MODEL_ID = os.getenv("RIME_MODEL_ID", "coda")

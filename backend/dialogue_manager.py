@@ -229,6 +229,7 @@ class DialogueDecision(BaseModel):
     derived: List[str] = Field(default_factory=list)
     question_slot: Optional[str] = None
     return_question: Optional[str] = None
+    skip_ack: bool = False
     mode: DialogueModeType = "templated"
     directive: str
 
@@ -588,6 +589,7 @@ class DialogueManager:
                 captured=captured,
                 derived=derived,
                 question_slot=next_slot,
+                skip_ack=skip_inc,
                 mode=_ACTION_MODE_MAP["ask_slot"],
                 directive=(
                     f"Do NOT ask for already collected slots {list(collected.keys())} or optional slots {skipped_optional}. "
@@ -641,6 +643,84 @@ class DialogueManager:
                 f"Ask ONLY one concise confirmation question: {question}"
             ),
         )
+
+    @classmethod
+    def build_fallback_response(
+        cls,
+        decision: DialogueDecision,
+        state: ConversationState,
+        today: Optional[date] = None,
+    ) -> str:
+        """
+        Build a localized templated response = rotated acknowledgement (from decision.captured) + question.
+        Skips acknowledgement on verbatim turns, empty captures, or filler/repeat turns.
+        """
+        lang = decision.language if decision.language in ("eng", "hin", "spa") else state.language
+        if lang not in ("eng", "hin", "spa"):
+            lang = "eng"
+        question = decision.question or _GENERAL_PROMPTS["clarify_booking_type"][lang]
+        if decision.mode == "verbatim":
+            return question
+
+        is_repeat = bool(
+            getattr(decision, "skip_ack", False)
+            or getattr(state, "skip_reask_increment", False)
+            or (
+                decision.question_slot
+                and state.ask_counts.get(decision.question_slot, 0) > 1
+                and not decision.captured
+            )
+        )
+        if is_repeat or not decision.captured:
+            return question
+
+        eff_today = today if today is not None else today_for(state)
+        captured_map = {k: v for k, v in decision.captured}
+        derived_set = set(decision.derived)
+
+        explicit_phrases: List[str] = []
+        derived_phrases: List[str] = []
+        consumed_keys: set[str] = set()
+
+        def _append_phrase(slot_name: str, text_val: str) -> None:
+            if not text_val:
+                return
+            if slot_name in derived_set:
+                if text_val not in explicit_phrases and text_val not in derived_phrases:
+                    derived_phrases.append(text_val)
+            else:
+                if text_val not in explicit_phrases:
+                    explicit_phrases.append(text_val)
+
+        for slot_name, val in decision.captured:
+            if slot_name in consumed_keys:
+                continue
+            if slot_name == "check_in" and "check_out" in captured_map:
+                consumed_keys.add("check_in")
+                consumed_keys.add("check_out")
+                _append_phrase("check_in", spoken_date_range(str(val), str(captured_map["check_out"]), lang))
+                continue
+            if slot_name == "date" and "return_date" in captured_map:
+                consumed_keys.add("date")
+                consumed_keys.add("return_date")
+                _append_phrase("date", spoken_date_range(str(val), str(captured_map["return_date"]), lang))
+                continue
+            consumed_keys.add(slot_name)
+            _append_phrase(slot_name, cls._humanize_slot_value(slot_name, val, lang, eff_today))
+
+        items = (explicit_phrases + derived_phrases)[:3]
+        if not items:
+            return question
+
+        joined = ", ".join(items)
+        idx = getattr(state, "turn_counter", 0) % 3
+        if lang == "hin":
+            ack = (f"ठीक है, {joined}। ", f"समझ गया, {joined}। ", f"जी, {joined}। ")[idx]
+        elif lang == "spa":
+            ack = (f"Perfecto, {joined}. ", f"Entendido, {joined}. ", f"Muy bien, {joined}. ")[idx]
+        else:
+            ack = (f"Got it, {joined}. ", f"Noted, {joined}. ", f"Sure, {joined}. ")[idx]
+        return f"{ack}{question}"
 
     @staticmethod
     def _consume_transfer_notice(state: ConversationState, lang: str) -> str:

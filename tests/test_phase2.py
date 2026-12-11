@@ -3,6 +3,7 @@ Phase 2 tests: Conversational Replies (2A-2F) with frozen dates and mocked LLMs.
 """
 
 from datetime import date
+import json
 import os
 import re
 import sys
@@ -224,3 +225,249 @@ def test_2b_prompt_builder_humanized_slots_no_iso_and_history_window():
     )
     assert "[RETURN_QUESTION]" in msgs_atr[0]["content"]
     assert dec_atr.return_question in msgs_atr[0]["content"]
+
+
+# ---------------------------------------------------------------------------
+# 2C. LLM Call Hygiene (reasoning params, lang max_tokens, timeouts, retry, fallback)
+# ---------------------------------------------------------------------------
+
+def _sse_chunk(content=None, finish_reason=None):
+    delta = {}
+    if content is not None:
+        delta["content"] = content
+    choice = {"delta": delta}
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
+    return "data: " + json.dumps({"choices": [choice]})
+
+
+def test_2c_reasoning_params_max_tokens_and_temperature():
+    import asyncio
+    import json
+    import backend.clients as clients
+    import backend.config as cfg
+
+    class MockStreamResp:
+        status_code = 200
+        def __init__(self, lines):
+            self._lines = lines
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def aread(self): return b""
+        async def aiter_lines(self):
+            for l in self._lines:
+                yield l
+
+    class MockClient:
+        def __init__(self):
+            self.payloads = []
+            self.timeouts = []
+        def stream(self, method, url, json=None, timeout=None):
+            self.payloads.append(json)
+            self.timeouts.append(timeout)
+            return MockStreamResp([_sse_chunk("Hello!"), "data: [DONE]"])
+
+    async def _run():
+        mc = MockClient()
+        for lang, expected_tokens in (("eng", 120), ("spa", 160), ("hin", 280)):
+            q = asyncio.Queue()
+            tel = {}
+            await clients.stream_groq_clauses(
+                [{"role": "user", "content": "hi"}],
+                q,
+                tel,
+                groq_client=mc,
+                fallback_text="fallback",
+                language=lang,
+            )
+            payload = mc.payloads[-1]
+            assert payload["temperature"] == 0.5
+            assert payload["max_tokens"] == expected_tokens
+            assert payload["stream"] is True
+            assert payload["reasoning_effort"] == cfg.GROQ_REASONING_EFFORT
+            assert payload["reasoning_format"] == cfg.GROQ_REASONING_FORMAT
+
+    asyncio.run(_run())
+
+
+def test_2c_think_only_fallback_length_trim_timeout_and_429_retry(monkeypatch):
+    import asyncio
+    import json
+    import httpx
+    import backend.clients as clients
+
+    class Resp:
+        def __init__(self, status_code=200, lines=None, delay=0.0):
+            self.status_code = status_code
+            self._lines = lines or []
+            self._delay = delay
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def aread(self): return b"rate limited"
+        async def aiter_lines(self):
+            for l in self._lines:
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                yield l
+
+    class ScriptedClient:
+        def __init__(self, responses):
+            self._resps = list(responses)
+            self.calls = 0
+        def stream(self, method, url, json=None, timeout=None):
+            self.calls += 1
+            nxt = self._resps.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    async def _drain(q):
+        items = []
+        while True:
+            x = await q.get()
+            if x is None:
+                break
+            items.append(x)
+        return items
+
+    async def _run():
+        # 1. Only <think>...</think> -> empty output fallback + llm_empty telemetry
+        c_think = ScriptedClient([Resp(200, [_sse_chunk("<think>internal plan</think>"), "data: [DONE]"])])
+        q1, tel1 = asyncio.Queue(), {}
+        await clients.stream_groq_clauses(
+            [{"role": "user", "content": "hi"}], q1, tel1, groq_client=c_think, fallback_text="Got it, Goa. Check-in date?"
+        )
+        out1 = await _drain(q1)
+        assert out1 == ["Got it, Goa. Check-in date?"]
+        assert tel1["llm_empty"] is True
+        assert tel1["fallback_used"] is True
+
+        # 2. finish_reason == "length" trims trailing incomplete clause back to complete sentence
+        c_len = ScriptedClient([
+            Resp(200, [
+                _sse_chunk("Got it, Goa. Which check-in"),
+                _sse_chunk(" date do", finish_reason="length"),
+                "data: [DONE]",
+            ])
+        ])
+        q2, tel2 = asyncio.Queue(), {}
+        await clients.stream_groq_clauses(
+            [{"role": "user", "content": "hi"}], q2, tel2, groq_client=c_len, fallback_text="fallback"
+        )
+        out2 = await _drain(q2)
+        assert out2 == ["Got it, Goa."]
+
+        # 3. First-token timeout -> emits fallback + llm_timeout telemetry
+        monkeypatch.setattr(clients, "GROQ_FIRST_TOKEN_TIMEOUT_SEC", 0.05)
+        monkeypatch.setattr(clients, "GROQ_TOTAL_TIMEOUT_SEC", 0.2)
+        c_to = ScriptedClient([Resp(200, [_sse_chunk("Too late."), "data: [DONE]"], delay=0.25)])
+        q3, tel3 = asyncio.Queue(), {}
+        await clients.stream_groq_clauses(
+            [{"role": "user", "content": "hi"}], q3, tel3, groq_client=c_to, fallback_text="Fallback after timeout."
+        )
+        out3 = await _drain(q3)
+        assert out3 == ["Fallback after timeout."]
+        assert tel3["llm_timeout"] is True
+        assert tel3["fallback_used"] is True
+
+        # 4. 429 retried once, then succeeds
+        monkeypatch.setattr(clients, "GROQ_FIRST_TOKEN_TIMEOUT_SEC", 4.0)
+        monkeypatch.setattr(clients, "GROQ_TOTAL_TIMEOUT_SEC", 8.0)
+        c_429 = ScriptedClient([
+            Resp(429, []),
+            Resp(200, [_sse_chunk("Recovered reply."), "data: [DONE]"]),
+        ])
+        q4, tel4 = asyncio.Queue(), {}
+        await clients.stream_groq_clauses(
+            [{"role": "user", "content": "hi"}], q4, tel4, groq_client=c_429, fallback_text="fallback"
+        )
+        out4 = await _drain(q4)
+        assert c_429.calls == 2
+        assert out4 == ["Recovered reply."]
+
+        # 5. ConnectError after first token is NOT retried
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        c_ce = ScriptedClient([
+            Resp(200, [_sse_chunk("First sentence. "), _sse_chunk("More")]),
+        ])
+        # Simulate error mid-stream directly by raising ConnectError inside aiter_lines after 1 token
+        class MidStreamFailResp(Resp):
+            async def aiter_lines(self):
+                yield _sse_chunk("First sentence. ")
+                raise httpx.ConnectError("dropped mid-stream", request=req)
+
+        c_mid = ScriptedClient([MidStreamFailResp(200), Resp(200, [_sse_chunk("Should not run")])])
+        q5, tel5 = asyncio.Queue(), {}
+        await clients.stream_groq_clauses(
+            [{"role": "user", "content": "hi"}], q5, tel5, groq_client=c_mid, fallback_text="fallback"
+        )
+        out5 = await _drain(q5)
+        assert c_mid.calls == 1
+        assert out5 == ["First sentence."]
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 2D. Templated Fallback + Localized Acknowledgement Rotation
+# ---------------------------------------------------------------------------
+
+def test_2d_localized_ack_join_rotation_and_skip_on_filler():
+    # English single slot + multi-slot date range join
+    st = ConversationState(session_id="2d_en")
+    st.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    d1 = DialogueManager.decide(st, today=FROZEN_TODAY)
+    fb1 = DialogueManager.build_fallback_response(d1, st, today=FROZEN_TODAY)
+    assert "Goa" in fb1
+    assert d1.question in fb1
+
+    # Rotation across 3 variants deterministically by turn_counter
+    variants = set()
+    for tc in (0, 1, 2):
+        st_rot = ConversationState(session_id=f"2d_rot_{tc}")
+        st_rot.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+        st_rot.turn_counter = tc
+        d_rot = DialogueManager.decide(st_rot, today=FROZEN_TODAY)
+        variants.add(DialogueManager.build_fallback_response(d_rot, st_rot, today=FROZEN_TODAY))
+    assert len(variants) == 3
+
+    # Multi-slot join ("Goa, 12 to 15 December") on an ask_slot turn
+    st_multi = ConversationState(session_id="2d_multi")
+    st_multi.process_user_utterance("flight from Delhi for 2 people on 12 to 15 December", today=FROZEN_TODAY)
+    d_multi = DialogueManager.decide(st_multi, today=FROZEN_TODAY)
+    assert d_multi.mode == "llm_phrase"
+    fb_multi = DialogueManager.build_fallback_response(d_multi, st_multi, today=FROZEN_TODAY)
+    assert "Delhi" in fb_multi
+    assert "12 to 15 December" in fb_multi
+
+    # Hotel range-only before city ("hotel from 12th to 15th December") also joins range + nights
+    st_hotel_r = ConversationState(session_id="2d_hotel_r")
+    st_hotel_r.process_user_utterance("hotel from 12th to 15th December", today=FROZEN_TODAY)
+    d_hr = DialogueManager.decide(st_hotel_r, today=FROZEN_TODAY)
+    fb_hr = DialogueManager.build_fallback_response(d_hr, st_hotel_r, today=FROZEN_TODAY)
+    assert "12 to 15 December" in fb_hr
+    assert "3 nights" in fb_hr
+
+    # Hindi & Spanish fallbacks
+    st_hi = ConversationState(session_id="2d_hi")
+    st_hi.process_user_utterance("मुझे गोवा में होटल चाहिए", today=FROZEN_TODAY)
+    d_hi = DialogueManager.decide(st_hi, today=FROZEN_TODAY)
+    fb_hi = DialogueManager.build_fallback_response(d_hi, st_hi, today=FROZEN_TODAY)
+    assert "गोवा" in fb_hi
+    assert d_hi.question in fb_hi
+
+    st_es = ConversationState(session_id="2d_es")
+    st_es.process_user_utterance("Quiero un hotel en Madrid", today=FROZEN_TODAY)
+    d_es = DialogueManager.decide(st_es, today=FROZEN_TODAY)
+    fb_es = DialogueManager.build_fallback_response(d_es, st_es, today=FROZEN_TODAY)
+    assert "Madrid" in fb_es
+    assert d_es.question in fb_es
+
+    # Filler/repeat skips ack
+    st_fill = ConversationState(session_id="2d_fill")
+    st_fill.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    DialogueManager.decide(st_fill, today=FROZEN_TODAY)
+    st_fill.process_user_utterance("um", today=FROZEN_TODAY)
+    d_fill = DialogueManager.decide(st_fill, today=FROZEN_TODAY)
+    fb_fill = DialogueManager.build_fallback_response(d_fill, st_fill, today=FROZEN_TODAY)
+    assert fb_fill == d_fill.question

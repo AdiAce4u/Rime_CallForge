@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import random
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -17,7 +19,13 @@ from backend.config import (
     DEEPGRAM_API_KEY,
     DEEPGRAM_MODEL,
     GROQ_API_KEY,
+    GROQ_FIRST_TOKEN_TIMEOUT_SEC,
+    GROQ_MAX_TOKENS_BY_LANG,
     GROQ_MODEL,
+    GROQ_REASONING_EFFORT,
+    GROQ_REASONING_FORMAT,
+    GROQ_TEMPERATURE,
+    GROQ_TOTAL_TIMEOUT_SEC,
     RIME_API_KEY,
     RIME_DEFAULT_VOICE,
     RIME_MODEL_ID,
@@ -169,106 +177,209 @@ async def run_stt_async(audio_bytes: bytes, content_type: str = "audio/webm") ->
         return {"transcript": "", "language": "en", "confidence": 0.0, "latency_ms": round(elapsed, 1)}
 
 
+def _trim_to_sentence_end(text: str) -> str:
+    """Trim partial/truncated text back to the last complete sentence terminator."""
+    cleaned = clean_tts_text(text)
+    if not cleaned:
+        return ""
+    matches = list(re.finditer(r"(?:[!?।॥]|(?<!\d)\.(?!\d))", cleaned))
+    if not matches:
+        return ""
+    return cleaned[: matches[-1].end()].strip()
+
+
 async def stream_groq_clauses(
     messages: List[Dict[str, str]],
     clause_queue: asyncio.Queue[Optional[str]],
     telemetry: Dict[str, Any],
     groq_client: Optional[httpx.AsyncClient] = None,
     fallback_text: Optional[str] = None,
+    language: str = "eng",
 ) -> None:
     """
     Stream SSE tokens from Groq LLM, strip reasoning/emojis, and push
     complete sentence/clause segments onto clause_queue for immediate TTS synthesis.
+    Enforces first-token (4s) and total (8s) timeouts, 1 retry on connect errors/429
+    only before the first token streams, sentence-end trimming when finish_reason=='length',
+    and empty-output templated fallback so the user never receives silence.
     """
     llm_start = time.perf_counter()
     url = "https://api.groq.com/openai/v1/chat/completions"
-    payload = {
+    lang_key = language if language in GROQ_MAX_TOKENS_BY_LANG else "eng"
+    max_tokens = GROQ_MAX_TOKENS_BY_LANG.get(lang_key, 120)
+    payload: Dict[str, Any] = {
         "model": GROQ_MODEL,
         "messages": messages,
-        "temperature": 0.1,
-        "max_tokens": 120,
+        "temperature": GROQ_TEMPERATURE,
+        "max_tokens": max_tokens,
         "stream": True,
     }
+    if GROQ_REASONING_EFFORT:
+        payload["reasoning_effort"] = GROQ_REASONING_EFFORT
+    if GROQ_REASONING_FORMAT:
+        payload["reasoning_format"] = GROQ_REASONING_FORMAT
+
+    telemetry["llm_empty"] = False
+    telemetry["llm_timeout"] = False
+    telemetry["fallback_used"] = False
+
     stripper = ThinkTagStripper()
     buffer = ""
     client = groq_client or get_groq_client()
+    emitted_count = 0
+    first_token_seen = False
+    truncated_by_length = False
+
+    req_timeout = httpx.Timeout(
+        timeout=GROQ_TOTAL_TIMEOUT_SEC,
+        connect=GROQ_FIRST_TOKEN_TIMEOUT_SEC,
+        read=GROQ_FIRST_TOKEN_TIMEOUT_SEC,
+    )
 
     try:
-        async with client.stream("POST", url, json=payload, timeout=12.0) as res:
-            if res.status_code != 200:
-                body = (await res.aread()).decode("utf-8", errors="replace")
-                logger.error(f"Groq LLM HTTP {res.status_code}: {body}")
-                telemetry["llm_ttft_ms"] = round((time.perf_counter() - llm_start) * 1000, 1)
-                telemetry["llm_ms"] = telemetry["llm_ttft_ms"]
-                await clause_queue.put(fallback_text or "I can assist you with your booking. Where would you like to travel?")
-                return
+        for attempt in range(2):
+            should_retry = False
+            try:
+                async with client.stream("POST", url, json=payload, timeout=req_timeout) as res:
+                    if res.status_code != 200:
+                        body = (await res.aread()).decode("utf-8", errors="replace")
+                        if res.status_code == 429 and attempt == 0 and not first_token_seen:
+                            logger.warning("Groq HTTP 429; retrying once with jittered backoff.")
+                            should_retry = True
+                        else:
+                            logger.error(f"Groq LLM HTTP {res.status_code}: {body}")
+                            break
+                    else:
+                        ait = res.aiter_lines().__aiter__()
+                        total_deadline = time.perf_counter() + GROQ_TOTAL_TIMEOUT_SEC
+                        first_token_deadline = time.perf_counter() + GROQ_FIRST_TOKEN_TIMEOUT_SEC
 
-            async for line in res.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
+                        while True:
+                            now_ts = time.perf_counter()
+                            deadline = total_deadline if first_token_seen else min(total_deadline, first_token_deadline)
+                            remaining = deadline - now_ts
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError("Groq streaming deadline exceeded")
 
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                raw_token = delta.get("content") or ""
-                if not raw_token:
-                    continue
+                            try:
+                                line = await asyncio.wait_for(ait.__anext__(), timeout=remaining)
+                            except StopAsyncIteration:
+                                break
+                            except asyncio.TimeoutError:
+                                telemetry["llm_timeout"] = True
+                                raise
 
-                visible_token = stripper.feed(raw_token)
-                if not visible_token:
-                    continue
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
 
-                if telemetry.get("llm_ttft_ms") is None:
-                    telemetry["llm_ttft_ms"] = round((time.perf_counter() - llm_start) * 1000, 1)
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            choice0 = choices[0]
+                            if choice0.get("finish_reason") == "length":
+                                truncated_by_length = True
+                            delta = choice0.get("delta") or {}
+                            raw_token = delta.get("content") or ""
+                            if not raw_token:
+                                continue
 
-                buffer += visible_token
-                while True:
-                    clause, buffer = extract_next_clause(buffer)
-                    if not clause:
-                        break
-                    cleaned = clean_tts_text(clause)
-                    if cleaned:
-                        await clause_queue.put(cleaned)
+                            visible_token = stripper.feed(raw_token)
+                            if not visible_token:
+                                continue
+
+                            first_token_seen = True
+                            if telemetry.get("llm_ttft_ms") is None:
+                                telemetry["llm_ttft_ms"] = round((time.perf_counter() - llm_start) * 1000, 1)
+
+                            buffer += visible_token
+                            while True:
+                                clause, buffer = extract_next_clause(buffer)
+                                if not clause:
+                                    break
+                                cleaned = clean_tts_text(clause)
+                                if cleaned:
+                                    await clause_queue.put(cleaned)
+                                    emitted_count += 1
+            except (httpx.ConnectError, httpx.ConnectTimeout) as conn_err:
+                if attempt == 0 and not first_token_seen:
+                    logger.warning(f"Groq connect error ({conn_err}); retrying once.")
+                    should_retry = True
+                else:
+                    raise
+
+            if should_retry:
+                await asyncio.sleep(random.uniform(0.05, 0.25))
+                continue
+            break
 
         tail = stripper.flush()
         if tail:
             buffer += tail
-        final_clause = clean_tts_text(buffer)
+        if truncated_by_length:
+            final_clause = _trim_to_sentence_end(buffer)
+        else:
+            final_clause = clean_tts_text(buffer)
         if final_clause:
+            first_token_seen = True
             if telemetry.get("llm_ttft_ms") is None:
                 telemetry["llm_ttft_ms"] = round((time.perf_counter() - llm_start) * 1000, 1)
             await clause_queue.put(final_clause)
+            emitted_count += 1
 
         telemetry["llm_ms"] = round((time.perf_counter() - llm_start) * 1000, 1)
         if telemetry.get("llm_ttft_ms") is None:
             telemetry["llm_ttft_ms"] = telemetry["llm_ms"]
     except asyncio.CancelledError:
         raise
+    except (asyncio.TimeoutError, httpx.TimeoutException) as te:
+        elapsed = round((time.perf_counter() - llm_start) * 1000, 1)
+        logger.warning(f"Groq timeout: {te}")
+        telemetry["llm_timeout"] = True
+        if telemetry.get("llm_ttft_ms") is None:
+            telemetry["llm_ttft_ms"] = elapsed
+        telemetry["llm_ms"] = elapsed
     except Exception as e:
         elapsed = round((time.perf_counter() - llm_start) * 1000, 1)
         logger.exception(f"Groq streaming error: {e}")
         if telemetry.get("llm_ttft_ms") is None:
             telemetry["llm_ttft_ms"] = elapsed
         telemetry["llm_ms"] = elapsed
-        if not buffer.strip():
-            await clause_queue.put(fallback_text or "I am ready to help you with your booking. What destination do you need?")
     finally:
+        if emitted_count == 0:
+            telemetry["llm_empty"] = True
+            telemetry["fallback_used"] = True
+            fb = clean_tts_text(
+                fallback_text or "I am ready to help you with your booking. What destination do you need?"
+            )
+            if fb:
+                await clause_queue.put(fb)
         await clause_queue.put(None)
 
 
-async def run_llm_async(messages: List[Dict[str, str]]) -> Dict[str, Any]:
+async def run_llm_async(
+    messages: List[Dict[str, str]],
+    language: str = "eng",
+    fallback_text: Optional[str] = None,
+    groq_client: Optional[httpx.AsyncClient] = None,
+) -> Dict[str, Any]:
     """Collect a streamed Groq completion for REST fallback endpoints."""
     clause_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
     telemetry: Dict[str, Any] = {"llm_ttft_ms": None, "llm_ms": 0.0}
-    await stream_groq_clauses(messages, clause_queue, telemetry)
+    await stream_groq_clauses(
+        messages,
+        clause_queue,
+        telemetry,
+        groq_client=groq_client,
+        fallback_text=fallback_text,
+        language=language,
+    )
 
     clauses: List[str] = []
     while True:
@@ -282,6 +393,9 @@ async def run_llm_async(messages: List[Dict[str, str]]) -> Dict[str, Any]:
         "text": reply,
         "latency_ms": telemetry["llm_ms"],
         "ttft_ms": telemetry["llm_ttft_ms"] or telemetry["llm_ms"],
+        "llm_empty": telemetry.get("llm_empty", False),
+        "llm_timeout": telemetry.get("llm_timeout", False),
+        "fallback_used": telemetry.get("fallback_used", False),
     }
 
 
