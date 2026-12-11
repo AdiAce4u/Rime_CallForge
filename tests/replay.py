@@ -1,0 +1,130 @@
+"""
+Offline dialogue replay harness for Saarthi Phase 0 diagnostics.
+
+Feeds utterances through IntentSlotExtractor + ConversationState + DialogueManager
+(no network, no audio) and prints extraction, state updates/errors, and the
+DialogueManager decision after each turn.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Sequence
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+from backend.conversation_state import ConversationState  # noqa: E402
+from backend.dialogue_manager import DialogueDecision, DialogueManager  # noqa: E402
+from backend.extraction import ExtractionResult, IntentSlotExtractor  # noqa: E402
+from backend.state_validator import StateUpdateResult  # noqa: E402
+
+REPLAY_SCENARIOS: Dict[str, Dict[str, Any]] = {
+    "A_hotel_en_date_range": {
+        "description": "hotel: expect NO question about nights or city after date range",
+        "utterances": [
+            "I need a hotel in Goa",
+            "from 12th to 15th December",
+        ],
+    },
+    "B_hotel_en_single_turn": {
+        "description": "hotel: expect asks nothing already given",
+        "utterances": [
+            "book a room in Goa for 3 nights from December 20th",
+        ],
+    },
+    "C_hotel_hi_date_range": {
+        "description": "Hindi hotel: city + Devanagari date range",
+        "utterances": [
+            "मुझे गोवा में होटल चाहिए",
+            "20 दिसंबर से 23 दिसंबर तक",
+        ],
+    },
+    "D_hotel_es_date_range": {
+        "description": "Spanish hotel: city + date range",
+        "utterances": [
+            "Quiero un hotel en Madrid del 12 al 15 de diciembre",
+        ],
+    },
+    "E_flight_en_all_required": {
+        "description": "flight: only a missing slot may be asked",
+        "utterances": [
+            "flight from Delhi to Mumbai tomorrow for 2 people",
+        ],
+    },
+}
+
+
+def replay_utterances(
+    utterances: Sequence[str],
+    session_id: str = "replay_session",
+    verbose: bool = True,
+) -> List[Dict[str, Any]]:
+    """Run utterances through IntentSlotExtractor -> ConversationState -> DialogueManager."""
+    state = ConversationState(session_id=session_id)
+    results: List[Dict[str, Any]] = []
+
+    for idx, text in enumerate(utterances, start=1):
+        extraction: ExtractionResult = IntentSlotExtractor.extract(text, state=state)
+        update_result: StateUpdateResult = state.apply_extraction(extraction)
+        decision: DialogueDecision = DialogueManager.decide(state)
+
+        record = {
+            "turn": idx,
+            "utterance": text,
+            "extraction": extraction,
+            "update_result": update_result,
+            "state_snapshot": state.to_dict(),
+            "decision": decision,
+        }
+        results.append(record)
+
+        if verbose:
+            extracted_pairs = [(u.slot, u.value) for u in extraction.slot_updates]
+            applied_pairs = list(update_result.applied_slots.items())
+            err_list = [
+                f"{e.slot}={e.value!r} ({e.reason})"
+                for e in state.validation_errors[-3:]
+            ]
+            conflict_list = [
+                f"{c.conflict_type}:{c.slot}({c.existing_value!r} vs {c.incoming_value!r})"
+                for c in state.conflicts
+            ]
+            print(f"  Turn {idx}: {text!r}")
+            print(
+                f"    extracted: intent={extraction.intent}, lang={extraction.language}, "
+                f"booking_type={extraction.booking_type}, slot_updates={extracted_pairs}"
+            )
+            print(
+                f"    state:     booking_type={state.booking_type}, applied={applied_pairs}, "
+                f"collected={state.get_collected_slots()}, missing={state.get_missing_slots()}"
+            )
+            if err_list:
+                print(f"    val_errs:  {err_list}")
+            if conflict_list:
+                print(f"    conflicts: {conflict_list}")
+            print(
+                f"    decision:  action={decision.action}, target_slot={decision.target_slot}, "
+                f"question={decision.question!r}"
+            )
+
+    return results
+
+
+def main() -> None:
+    for name, cfg in REPLAY_SCENARIOS.items():
+        print(f"\n=== {name} ({cfg['description']}) ===")
+        replay_utterances(cfg["utterances"], session_id=name, verbose=True)
+
+
+if __name__ == "__main__":
+    main()

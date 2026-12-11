@@ -65,7 +65,7 @@ from backend.config import (
     load_system_prompt,
     logger,
 )
-from backend.conversation_state import Session, SessionManager
+from backend.conversation_state import ConversationState, Session, SessionManager
 from backend.dialogue_manager import DialogueManager, build_response_messages
 from backend.logs import get_log_summary, record_log, service_logs
 from backend.text_utils import (
@@ -156,6 +156,27 @@ _FILLER_NOISE_WORDS = frozenset({
     "uh", "um", "uhh", "umm", "ah", "ahh", "eh", "oh", "hmm", "hm", "mm", "mhm",
     "a", "i", "the", "an",
 })
+
+
+def _log_turn_diagnostics(transcript: str, state: ConversationState) -> None:
+    """Log single-line diagnostic summary right after extract_and_update/process_user_utterance."""
+    updates = (
+        list(state.last_update_result.applied_slots.items())
+        if state.last_update_result is not None
+        else []
+    )
+    recent_errors = [
+        {"slot": e.slot, "value": e.value, "reason": e.reason}
+        for e in state.validation_errors[-3:]
+    ]
+    logger.info(
+        "TURN %r | updates=%s | validation_errors=%s | missing=%s | booking_type=%s",
+        transcript,
+        updates,
+        recent_errors,
+        state.get_missing_slots(),
+        state.booking_type,
+    )
 
 
 def _is_filler_only(text: str) -> bool:
@@ -338,6 +359,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             system_prompt = load_system_prompt()
             lang_directive = build_language_directive(detected_key)
             ws_session.state.process_user_utterance(user_text, language=detected_key)
+            _log_turn_diagnostics(user_text, ws_session.state)
             decision = DialogueManager.decide(ws_session.state)
             llm_messages = build_response_messages(
                 session=ws_session,
@@ -788,6 +810,7 @@ async def handle_concierge_chat(req: ChatRequest):
         rime_lang = profile["lang"]
 
         session.state.process_user_utterance(user_text, language=detected_key)
+        _log_turn_diagnostics(user_text, session.state)
         decision = DialogueManager.decide(session.state)
         conversation = build_response_messages(
             session=session,
@@ -869,6 +892,7 @@ async def handle_audio_turn(
         rime_lang = profile["lang"]
 
         session.state.process_user_utterance(user_transcript, language=detected_key)
+        _log_turn_diagnostics(user_transcript, session.state)
         decision = DialogueManager.decide(session.state)
         conversation = build_response_messages(
             session=session,
