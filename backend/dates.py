@@ -7,9 +7,10 @@ relative days, weekdays, and timezone-aware `today_for(session)` calculation.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TIMEZONE = "Asia/Kolkata"
@@ -289,3 +290,233 @@ def spoken_date(iso: str, lang: str = "eng", today: Optional[date] = None) -> st
             return f"{prefix}, {base}"
 
     return base
+
+
+@dataclass(frozen=True)
+class DateRangeMatch:
+    """Resolved ISO date pair and matched character span in the source text."""
+
+    start_iso: str
+    end_iso: str
+    span_start: int
+    span_end: int
+
+
+_RANGE_BAD_AFTER_RE = re.compile(
+    r"^\s*(?:people|passengers?|persons?|guests?|adults?|nights?|days?|"
+    r"रातें?|रात|दिन|raat|raatein|din|यात्री|लोग|मेहमान|"
+    r"noches?|días?|dias|pasajeros?|personas?|huéspedes?|"
+    r"rupees?|dollars?|euros?|rs\.?|inr|usd|eur|₹|\$|€)",
+    re.IGNORECASE,
+)
+_RANGE_BAD_BEFORE_RE = re.compile(
+    r"(?:[$₹€£]|rs\.?|inr|usd|eur)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _prev_month(year: int, month: int) -> Tuple[int, int]:
+    return (year - 1, 12) if month == 1 else (year, month - 1)
+
+
+def _next_month(year: int, month: int) -> Tuple[int, int]:
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def _parse_range_endpoint(
+    raw_atom: str,
+    today: date,
+    lang: str,
+) -> Tuple[Optional[date], Optional[int], Optional[int], bool]:
+    """
+    Parse one endpoint of a date range.
+    Returns (resolved_date_or_none, explicit_month_or_none, day_num_or_none, is_bare_day).
+    """
+    atom = re.sub(r"\s+", " ", raw_atom.strip()).lower()
+    if not atom:
+        return None, None, None, False
+
+    m_iso = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", atom)
+    if m_iso:
+        try:
+            d = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+            return d, d.month, d.day, False
+        except ValueError:
+            return None, None, None, False
+
+    m_md = re.fullmatch(
+        rf"({_MONTH_REGEX_ALT})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{{4}}))?",
+        atom,
+    )
+    if m_md:
+        m_num = _MONTH_NUMBERS.get(m_md.group(1))
+        d_num = int(m_md.group(2))
+        y_num = int(m_md.group(3)) if m_md.group(3) else None
+        iso = _resolve_month_day(m_md.group(1), d_num, today, y_num)
+        return (date.fromisoformat(iso) if iso else None), m_num, d_num, False
+
+    m_dm = re.fullmatch(
+        rf"(?:the\s+)?(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:(?:of|de)\s+)?({_MONTH_REGEX_ALT})"
+        rf"(?:\s+(?:de\s+)?(\d{{4}})|\s*,\s*(\d{{4}}))?",
+        atom,
+    )
+    if m_dm:
+        d_num = int(m_dm.group(1))
+        m_num = _MONTH_NUMBERS.get(m_dm.group(2))
+        yr_str = m_dm.group(3) or m_dm.group(4)
+        y_num = int(yr_str) if yr_str else None
+        iso = _resolve_month_day(m_dm.group(2), d_num, today, y_num)
+        return (date.fromisoformat(iso) if iso else None), m_num, d_num, False
+
+    m_bare = re.fullmatch(r"(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?", atom)
+    if m_bare:
+        d_num = int(m_bare.group(1))
+        if 1 <= d_num <= 31:
+            return None, None, d_num, True
+        return None, None, None, False
+
+    iso_rel = resolve_date(atom, today=today, lang=lang)
+    if iso_rel:
+        d = date.fromisoformat(iso_rel)
+        return d, d.month, d.day, False
+    return None, None, None, False
+
+
+def resolve_date_range(
+    text: str,
+    today: date,
+    lang: str = "eng",
+    allow_monthless: bool = False,
+) -> Optional[DateRangeMatch]:
+    """
+    Match and resolve a multilingual date range (EN / ES / HI) into ISO start/end
+    dates plus character span. Returns None when no valid range pattern matches.
+    """
+    norm = normalize_digits(text or "")
+    if not norm.strip():
+        return None
+
+    atom_iso = r"\d{4}-\d{2}-\d{2}"
+    atom_md = rf"(?:{_MONTH_REGEX_ALT})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s*,?\s*\d{{4}})?"
+    atom_dm = (
+        rf"(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\s+(?:(?:of|de)\s+)?(?:{_MONTH_REGEX_ALT})"
+        rf"(?:\s+(?:de\s+)?\d{{4}}|\s*,\s*\d{{4}})?"
+    )
+    atom_bare = r"(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?"
+    atom_rel = (
+        r"day\s+after\s+tomorrow|pasado\s+mañana|pasado\s+manana|"
+        r"tomorrow|mañana|manana|today|tonight|hoy|आज|कल|परसों|परसो|aaj|kal|parso"
+    )
+    atom_wd = (
+        rf"(?:(?:next|अगले|अगला|अगली|agle|agla|agli|(?:el\s+)?(?:próximo|proximo|siguiente))\s+)?(?:{_WEEKDAY_REGEX_ALT})"
+    )
+    atom_pat = rf"(?:{atom_iso}|{atom_md}|{atom_dm}|{atom_rel}|{atom_wd}|{atom_bare})"
+
+    patterns = (
+        # ES: "desde el 12 hasta el 15 de diciembre", "del 12 al 15 de diciembre"
+        rf"{_BOUNDARY_L}(?:desde(?:\s+el)?|del)\s+(?P<start>{atom_pat})\s+(?:al|hasta(?:\s+el)?)\s+(?P<end>{atom_pat}){_BOUNDARY_R}",
+        rf"{_BOUNDARY_L}(?P<start>{atom_pat})\s+(?:al|hasta(?:\s+el)?)\s+(?P<end>{atom_pat}){_BOUNDARY_R}",
+        # HI / Hinglish: "20 दिसंबर से 23 दिसंबर तक", "12 से 15 दिसंबर", "12 se 15 December"
+        rf"{_BOUNDARY_L}(?P<start>{atom_pat})\s+(?:से|se)\s+(?P<end>{atom_pat})(?:\s+(?:तक|tak))?{_BOUNDARY_R}",
+        # EN: "from 12th to 15th December", "12-15 Dec", "December 12 to 15", "from the 12th till the 15th of December"
+        rf"{_BOUNDARY_L}(?:from\s+)?(?P<start>{atom_pat})\s+(?:to|till|until)\s+(?:the\s+)?(?P<end>{atom_pat}){_BOUNDARY_R}",
+        rf"{_BOUNDARY_L}(?P<start>\d{{1,2}}(?:st|nd|rd|th)?)\s*-\s*(?P<end>{atom_dm}|{atom_bare}){_BOUNDARY_R}",
+    )
+
+    for pat in patterns:
+        for m in re.finditer(pat, norm, flags=re.IGNORECASE):
+            s_raw = m.group("start")
+            e_raw = m.group("end")
+
+            # Do not split an ISO date like 2026-12-15 on "-"
+            if "-" in m.group(0) and re.search(r"\d{4}-\d{2}-\d{2}", norm[max(0, m.start() - 5): m.end() + 5]):
+                if re.fullmatch(r"\d{1,2}", s_raw.strip()):
+                    continue
+
+            d_start, m_start, day_start, bare_start = _parse_range_endpoint(s_raw, today, lang)
+            d_end, m_end, day_end, bare_end = _parse_range_endpoint(e_raw, today, lang)
+
+            if bare_start and bare_end:
+                if not allow_monthless:
+                    continue
+                if _RANGE_BAD_AFTER_RE.match(norm[m.end():]) or _RANGE_BAD_BEFORE_RE.search(norm[:m.start()]):
+                    continue
+                if day_start is None or day_end is None:
+                    continue
+                base_y, base_m = (today.year, today.month) if day_start >= today.day else _next_month(today.year, today.month)
+                try:
+                    d_start = date(base_y, base_m, day_start)
+                except ValueError:
+                    continue
+                if day_end < day_start and day_start >= 25 and day_end <= 7:
+                    end_y, end_m = _next_month(base_y, base_m)
+                else:
+                    end_y, end_m = base_y, base_m
+                try:
+                    d_end = date(end_y, end_m, day_end)
+                except ValueError:
+                    continue
+            elif bare_start and d_end is not None and day_start is not None:
+                if day_start > d_end.day:
+                    prev_y, prev_m = _prev_month(d_end.year, d_end.month)
+                    try:
+                        d_start = date(prev_y, prev_m, day_start)
+                    except ValueError:
+                        continue
+                else:
+                    try:
+                        d_start = date(d_end.year, d_end.month, day_start)
+                    except ValueError:
+                        continue
+            elif bare_end and d_start is not None and day_end is not None:
+                if _RANGE_BAD_AFTER_RE.match(norm[m.end():]):
+                    continue
+                try:
+                    d_end = date(d_start.year, d_start.month, day_end)
+                except ValueError:
+                    continue
+            elif d_start is not None and d_end is not None:
+                if m_start and m_end and m_end < m_start and d_end < d_start and d_end.year == d_start.year:
+                    try:
+                        d_end = date(d_start.year + 1, d_end.month, d_end.day)
+                    except ValueError:
+                        pass
+
+            if d_start is not None and d_end is not None:
+                return DateRangeMatch(
+                    start_iso=d_start.isoformat(),
+                    end_iso=d_end.isoformat(),
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+
+    return None
+
+
+def resolve_ordinal_with_anchor(text: str, today: date, anchor: Optional[date] = None) -> Optional[str]:
+    """Resolve an ordinal day phrase without month (e.g. 'the 16th') using an anchor month/year."""
+    norm = normalize_digits(re.sub(r"\s+", " ", (text or "").strip())).lower()
+    if not norm:
+        return None
+    m = re.search(rf"{_BOUNDARY_L}(?:the\s+|el\s+)?(\d{{1,2}})(?:st|nd|rd|th){_BOUNDARY_R}", norm)
+    if not m:
+        m = re.search(rf"{_BOUNDARY_L}(?:the\s+|el\s+)(\d{{1,2}}){_BOUNDARY_R}", norm)
+    if not m:
+        return None
+    if _RANGE_BAD_AFTER_RE.match(norm[m.end():]):
+        return None
+    day_num = int(m.group(1))
+    if day_num < 1 or day_num > 31:
+        return None
+    ref = anchor if anchor is not None else today
+    try:
+        cand = date(ref.year, ref.month, day_num)
+    except ValueError:
+        return None
+    if anchor is None and cand < today:
+        ny, nm = _next_month(today.year, today.month)
+        try:
+            cand = date(ny, nm, day_num)
+        except ValueError:
+            return None
+    return cand.isoformat()
