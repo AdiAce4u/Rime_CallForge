@@ -102,7 +102,7 @@ _NEGATIVE_CUES = frozenset({
 })
 
 _FILLER_WORDS = frozenset({
-    "uh", "um", "uhh", "umm", "ah", "ahh", "eh", "oh", "hmm", "hm", "mm", "mhm",
+    "uh", "um", "uhm", "uhh", "umm", "ah", "ahh", "eh", "oh", "hmm", "hm", "mm", "mhm",
     "er", "erm", "huh", "उम्म", "हम्म",
 })
 
@@ -149,7 +149,8 @@ _NON_PLACE_WORDS = frozenset({
     "somewhere", "anywhere", "everything", "help", "reason", "way", "time", "date", "day", "days",
     "night", "nights", "week", "weeks", "weekend",
     "wait", "second", "minute", "fine", "good", "nice", "best", "cheap", "cheapest",
-    "uh", "um", "uhh", "umm", "ah", "ahh", "eh", "oh", "hmm", "hm", "mm", "mhm", "er", "erm",
+    "uh", "um", "uhm", "uhh", "umm", "ah", "ahh", "eh", "oh", "hmm", "hm", "mm", "mhm", "er", "erm",
+    "pues", "bueno", "acha", "achha", "अच्छा", "हम्म", "cambiar", "destino",
     "fast", "fastest", "nearest", "closest", "nearby", "around", "tourist", "tourists",
     "some", "any", "what", "which", "where", "when", "how", "why", "who", "dont", "don't",
     "for", "from", "till", "until", "del", "desde", "al", "para", "hasta", "de", "la",
@@ -172,6 +173,8 @@ _STRONG_NON_PLACE_TOKENS = frozenset({
     "info", "information", "anything", "something", "nothing", "somewhere", "anywhere",
     "everything", "don't", "dont", "know", "location", "locations", "destination", "origin",
     "pickup", "dropoff", "आकर्षण", "जानकारी", "atracción", "atracciones", "ubicación",
+    "hello", "hi", "hey", "thanks", "namaste", "नमस्ते", "कैसे", "हो", "आप", "क्या",
+    "hola", "gracias", "cómo", "como", "estás", "estas",
 })
 
 _NON_PLACE_PREFIXES = (
@@ -328,6 +331,22 @@ def _clean_place(raw: str) -> str:
             tokens_map[marker] = city
             masked = pat.sub(marker, masked)
 
+    masked = re.sub(
+        r"^(?:the|a|an|el|la|los|las|del|de\s+la|desde|al|para|hasta|for|from|till|until|"
+        r"मुझे|हमें|मैं|हम|कृपया|mujhe|hame|hum|main|"
+        r"uh|um|uhm|uhh|umm|hmm|hm|हम्म|उम्म|pues|bueno|acha|achha|अच्छा|"
+        r"(?:(?:आज|कल|परसों|सुबह|शाम|दोपहर|रात|aaj|kal|parso|subah|shaam|sham)\s+)*"
+        r"\d{1,2}(?::\d{2})?\s*(?:बजे|baje|am|pm))\s+",
+        "",
+        masked.strip(),
+        flags=re.IGNORECASE,
+    )
+    masked = re.sub(
+        r"^(?:मुझे|हमें|मैं|हम|कृपया|mujhe|hame|hum|main|आज|कल|परसों|सुबह|शाम|दोपहर|रात|aaj|kal|parso|subah|shaam|sham)\s+",
+        "",
+        masked.strip(),
+        flags=re.IGNORECASE,
+    )
     masked = re.split(
         rf"(?:\s+|(?<![A-Za-z0-9_\u0900-\u097F]))(?:\d{{4}}-\d{{2}}-\d{{2}}|in\s+\d+|\d+(?:st|nd|rd|th)(?![A-Za-z0-9_])|\d+\s+(?:{_MONTH_REGEX_ALT_OR_UNIT})|{_PLACE_SPLIT_WORDS_ALT})(?![A-Za-z0-9_\u0900-\u097F])",
         masked,
@@ -335,7 +354,8 @@ def _clean_place(raw: str) -> str:
         flags=re.IGNORECASE,
     )[0]
     masked = re.sub(
-        r"^(?:the|a|an|el|la|los|las|del|de\s+la|desde|al|para|hasta|for|from|till|until)\s+",
+        r"^(?:the|a|an|el|la|los|las|del|de\s+la|desde|al|para|hasta|for|from|till|until|"
+        r"uh|um|uhm|uhh|umm|hmm|hm|हम्म|उम्म|pues|bueno|acha|achha|अच्छा)\s+",
         "",
         masked.strip(),
         flags=re.IGNORECASE,
@@ -789,15 +809,15 @@ class IntentSlotExtractor:
             raw_for_places,
             re.IGNORECASE,
         )
-        # 2) Spanish: "de/desde <A> a/hasta <B>"
+        # 2) Spanish: "de/desde <A> a/al/hasta <B>"
         m_es_route = re.search(
-            r"\b(?:desde|de)\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9\s'-]{2,35}?)\s+(?:hasta|a)\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9\s'-]{2,35})",
+            r"\b(?:desde|de)\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9\s'-]{2,35}?)\s+(?:hasta|al|a)\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9\s'-]{2,35})",
             raw_for_places,
             re.IGNORECASE,
         )
-        # 3) Hindi / Hinglish: "<A> से <B>" or "<A> se <B>"
+        # 3) Hindi / Hinglish: "<A> से <B>" or "<A> se <B>" (multi-word location allowed before से)
         m_hi_route = re.search(
-            r"([\u0900-\u097FA-Za-z0-9'-]{2,30})\s+(?:से|se)\s+([\u0900-\u097FA-Za-z0-9'-]{2,30})",
+            r"([\u0900-\u097FA-Za-z0-9\s'-]{2,40}?)\s+(?:से|se)\s+([\u0900-\u097FA-Za-z0-9'-]{2,30})",
             raw_for_places,
             re.IGNORECASE,
         )
@@ -844,7 +864,8 @@ class IntentSlotExtractor:
                 re.IGNORECASE,
             )
             m_corr_dest = re.search(
-                r"(?:\b(?:destination|dropoff|drop|city|location|going|fly|flying|destino|ciudad)\s+(?:to|in|as|a|para)?|"
+                r"(?:\b(?:mejor\s+)?(?:cambiar|cambio)\s+(?:destino|ciudad|location|city|destination)\s+(?:a|para|to)\s+|"
+                r"\b(?:destination|dropoff|drop|city|location|going|fly|flying|destino|ciudad)\s+(?:to|in|as|a|para)?|"
                 r"\b(?:change|update|switch)(?:\s+(?:it|the\s+location|the\s+city|the\s+destination|the\s+dropoff))?\s+to\b|"
                 r"\b(?:make it|switch to|instead(?:\s+of\s+[\w\s'-]+)?|mejor(?:\s+a|\s+para)?|en lugar de\s+[\wÁÉÍÓÚÜÑáéíóúüñ\s'-]+,?|"
                 r"की जगह))\s*([A-Za-zÁÉÍÓÚÜÑáéíóúüñ\u0900-\u097F0-9\s'-]{2,35})",
@@ -889,7 +910,7 @@ class IntentSlotExtractor:
                         c_val = _verify_place(m_city.group(1))
                         if c_val:
                             _add("city", c_val, 0.9)
-                    m_hi_city = re.search(r"([\u0900-\u097FA-Za-z'-]{2,30})\s+में(?:\s|$|[.,!?])", raw_for_places)
+                    m_hi_city = re.search(r"([\u0900-\u097FA-Za-z'-]{2,30})\s+(?:में|mein)(?:\s|$|[.,!?])", raw_for_places, re.IGNORECASE)
                     if m_hi_city and "city" not in updates:
                         c_val = _verify_place(m_hi_city.group(1))
                         if c_val:
@@ -976,7 +997,7 @@ class IntentSlotExtractor:
                     m_rel_now = re.search(r"(?:^|\b|\s)(now|immediately|ahora|अभी|तुरंत)(?:\b|\s|$)", lower)
                     if m_rel_now:
                         _add("pickup_time", m_rel_now.group(1).strip(), 0.92, corr=is_correction)
-            else:
+            elif booking_type is not None or is_correction:
                 iso_date = resolve_date(raw, today=eff_today, lang=lang)
                 if iso_date is None and (
                     (state is not None and (state.slots.get("check_in") or state.slots.get("date") or state.slots.get("check_out")))
@@ -1007,7 +1028,9 @@ class IntentSlotExtractor:
             num_alt = "|".join(sorted((re.escape(k) for k in _WORD_NUMBERS.keys()), key=len, reverse=True))
             nights_val: Optional[int] = None
 
-            if re.search(r"(?:^|\b)(?:(?:un\s+)?fin\s+de\s+semana|weekend)(?:\b|$)|वीकेंड", norm_dur):
+            if re.search(r"\blong\s+weekend\b", norm_dur):
+                nights_val = 3
+            elif re.search(r"(?:^|\b)(?:(?:un\s+)?fin\s+de\s+semana|weekend)(?:\b|$)|वीकेंड", norm_dur):
                 nights_val = 2
             else:
                 m_one_week = re.search(
@@ -1044,7 +1067,7 @@ class IntentSlotExtractor:
         # ---- D. Passengers / Guests ----
         m_pax = re.search(
             r"(?:^|\b|\s)(\d+|one|two|three|four|five|six|एक|दो|तीन|चार|पांच|पाँच|uno|dos|tres|cuatro|cinco)\s+"
-            r"(?:passengers?|people|persons?|guests?|adults?|यात्री|लोग|मेहमान|pasajeros?|personas?|huéspedes?)(?:\b|\s|$)",
+            r"(?:passengers?|travelers?|travellers?|people|persons?|guests?|adults?|यात्री|लोग|मेहमान|logo|logon|pasajeros?|personas?|huéspedes?)(?:\b|\s|$)",
             lower,
         )
         if m_pax:
@@ -1095,7 +1118,11 @@ class IntentSlotExtractor:
 
             if target_followup and not updates:
                 if target_followup in ("nights", "passengers", "guests"):
-                    stripped_num = re.sub(r"^(?:no|nope|nahi|nahin|नहीं|ना)[\s,]+", "", lower.strip())
+                    stripped_num = re.sub(
+                        r"^(?:no|nope|nahi|nahin|नहीं|ना|uh|um|uhm|uhh|umm|hmm|hm|हम्म|उम्म|pues|acha|अच्छा)[\s,]+",
+                        "",
+                        lower.strip(),
+                    )
                     tokens = re.findall(r"[\w\u0900-\u097F]+", normalize_digits(stripped_num))
                     if len(tokens) == 1:
                         num_val = _parse_int_token(tokens[0])

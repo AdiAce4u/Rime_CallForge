@@ -302,6 +302,7 @@ async def extract_hybrid(
     today: Optional[date] = None,
     lang: Optional[str] = None,
     tz: Optional[str] = None,
+    now: Optional[datetime] = None,
     groq_client: Optional[httpx.AsyncClient] = None,
     llm_call_fn: Optional[Callable[..., Awaitable[str]]] = None,
 ) -> Tuple[ExtractionResult, Dict[str, Any]]:
@@ -311,7 +312,7 @@ async def extract_hybrid(
     """
     eff_today = today if today is not None else today_for(state)
     eff_tz = tz or state.tz
-    regex_res = IntentSlotExtractor.extract(text, state=state, language=lang, today=eff_today)
+    regex_res = IntentSlotExtractor.extract(text, state=state, language=lang, today=eff_today, now=now)
     eff_lang = regex_res.language
 
     telemetry: Dict[str, Any] = {
