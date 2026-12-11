@@ -104,6 +104,13 @@ class ConversationState:
     last_turn_had_progress: bool = False
     form_seq: int = 0
     last_slot_errors: Dict[str, str] = field(default_factory=dict)
+    last_extract_telemetry: Dict[str, Any] = field(default_factory=lambda: {
+        "llm_extract_used": False,
+        "llm_extract_ms": 0.0,
+        "llm_extract_slots": [],
+        "llm_extract_failed": False,
+        "llm_extract_rejected": [],
+    })
     archived_bookings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _last_transcript_norm: str = ""
     _last_transcript_ts: float = 0.0
@@ -490,6 +497,13 @@ class ConversationState:
         self.last_user_text = ""
         self.last_turn_had_progress = False
         self.last_slot_errors.clear()
+        self.last_extract_telemetry = {
+            "llm_extract_used": False,
+            "llm_extract_ms": 0.0,
+            "llm_extract_slots": [],
+            "llm_extract_failed": False,
+            "llm_extract_rejected": [],
+        }
         self.archived_bookings.clear()
         self._last_transcript_norm = ""
         self._last_transcript_ts = 0.0
@@ -724,6 +738,34 @@ class ConversationState:
         elif self.booking_type == "cab":
             if self.update_slot("pickup_time", start_iso, today=eff_today, run_derive=False):
                 applied_slots["pickup_time"] = self.slots["pickup_time"]
+
+    def check_and_mark_duplicate(
+        self,
+        text: str,
+        dedup_window_sec: float = 2.5,
+    ) -> bool:
+        """Record normalized transcript timestamp and return True if it duplicates the previous utterance inside dedup_window_sec."""
+        raw = (text or "").strip()
+        norm = _normalize_transcript(raw)
+        mono_now = time.monotonic()
+        if norm and norm == self._last_transcript_norm and (mono_now - self._last_transcript_ts) <= dedup_window_sec:
+            self.last_derived_slots = {}
+            self.last_turn_had_progress = False
+            self.last_update_result = StateUpdateResult(
+                applied_slots={},
+                derived_slots={},
+                preserved_slots=self.get_collected_slots(),
+                inferred_slots=self.get_inferred_slots(),
+                confirmed_slots=self.get_confirmed_slots(),
+                missing_slots=self.get_missing_slots(),
+                conflicts=list(self.conflicts),
+                duplicate_skipped=True,
+            )
+            return True
+        self._last_transcript_norm = norm
+        self._last_transcript_ts = mono_now
+        self.last_user_text = raw
+        return False
 
     def extract_and_update(
         self,

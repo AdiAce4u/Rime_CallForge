@@ -73,6 +73,7 @@ from backend.dialogue_manager import DialogueDecision, DialogueManager, build_re
 from backend.extraction import BOOKING_SLOT_SCHEMAS, IntentSlotExtractor
 from backend.form import form_payload, format_slot_display, localized_error_message
 from backend.guard import OutputGuard
+from backend.llm_extract import extract_hybrid
 from backend.state_validator import SlotValidator
 from backend.logs import get_log_summary, record_log, service_logs
 from backend.text_utils import (
@@ -217,11 +218,26 @@ async def _commit_turn_state(
         )
         profile = resolve_voice_profile(detected_key, preferred_voice)
         turn_today = today_for(session)
-        session.state.process_user_utterance(
-            user_text,
-            language=detected_key,
-            today=turn_today,
-        )
+        raw = (user_text or "").strip()
+        if raw:
+            if not session.state.check_and_mark_duplicate(raw):
+                extraction, ex_tel = await extract_hybrid(
+                    session.state,
+                    raw,
+                    today=turn_today,
+                    lang=detected_key,
+                    tz=session.tz,
+                )
+                session.state.apply_extraction(extraction, today=turn_today)
+                session.state.last_extract_telemetry = ex_tel
+            else:
+                session.state.last_extract_telemetry = {
+                    "llm_extract_used": False,
+                    "llm_extract_ms": 0.0,
+                    "llm_extract_slots": [],
+                    "llm_extract_failed": False,
+                    "llm_extract_rejected": [],
+                }
         _log_turn_diagnostics(user_text, session.state)
         decision = DialogueManager.decide(session.state, today=turn_today)
         llm_messages = build_response_messages(
@@ -288,7 +304,16 @@ async def _generate_rest_reply(
     turn_today = today_for(session)
     async with session.async_lock():
         f_state = form_payload(session.state, lang=detected_key, today=turn_today)
+        ex_tel = dict(getattr(session.state, "last_extract_telemetry", None) or {})
     mode = decision.mode
+
+    ex_fields = {
+        "llm_extract_used": bool(ex_tel.get("llm_extract_used", False)),
+        "llm_extract_ms": float(ex_tel.get("llm_extract_ms", 0.0) or 0.0),
+        "llm_extract_slots": list(ex_tel.get("llm_extract_slots", [])),
+        "llm_extract_failed": bool(ex_tel.get("llm_extract_failed", False)),
+        "llm_extract_rejected": list(ex_tel.get("llm_extract_rejected", [])),
+    }
 
     if mode in ("verbatim", "templated"):
         agent_reply = (
@@ -310,6 +335,7 @@ async def _generate_rest_reply(
                 "guard_rejected": False,
                 "fallback_used": False,
                 "form_state": f_state,
+                **ex_fields,
             },
         )
 
@@ -339,6 +365,7 @@ async def _generate_rest_reply(
             "guard_rejected": guard.rejected,
             "fallback_used": bool(llm_res.get("fallback_used", False) or guard.rejected),
             "form_state": f_state,
+            **ex_fields,
         },
     )
 
@@ -733,6 +760,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
 
         async with ws_session.async_lock():
             ws_session.append_history(user_text, full_reply)
+            ex_tel = dict(getattr(ws_session.state, "last_extract_telemetry", None) or {})
 
         record_log(
             log_type="Voice Concierge",
@@ -750,6 +778,11 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 "llm_timeout": bool(telemetry.get("llm_timeout", False)),
                 "guard_rejected": guard.rejected,
                 "fallback_used": bool(telemetry.get("fallback_used", False) or guard.rejected),
+                "llm_extract_used": bool(ex_tel.get("llm_extract_used", False)),
+                "llm_extract_ms": float(ex_tel.get("llm_extract_ms", 0.0) or 0.0),
+                "llm_extract_slots": list(ex_tel.get("llm_extract_slots", [])),
+                "llm_extract_failed": bool(ex_tel.get("llm_extract_failed", False)),
+                "llm_extract_rejected": list(ex_tel.get("llm_extract_rejected", [])),
             },
         )
 
@@ -1017,6 +1050,13 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                                         st.summary_presented_turn = None
                                         st.last_turn_had_progress = True
                                         st.last_update_result = None
+                                        st.last_extract_telemetry = {
+                                            "llm_extract_used": False,
+                                            "llm_extract_ms": 0.0,
+                                            "llm_extract_slots": [],
+                                            "llm_extract_failed": False,
+                                            "llm_extract_rejected": [],
+                                        }
                                         edit_form_payload = form_payload(st, lang=edit_lang, today=turn_today)
                                         edit_decision = DialogueManager.decide(st, today=turn_today)
                                         edit_profile = resolve_voice_profile(edit_lang, preferred_voice)
@@ -1086,6 +1126,13 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                                         st.summary_presented_turn = None
                                         st.last_turn_had_progress = True
                                         st.last_update_result = None
+                                        st.last_extract_telemetry = {
+                                            "llm_extract_used": False,
+                                            "llm_extract_ms": 0.0,
+                                            "llm_extract_slots": [],
+                                            "llm_extract_failed": False,
+                                            "llm_extract_rejected": [],
+                                        }
                                         edit_form_payload = form_payload(st, lang=edit_lang, today=turn_today)
                                         edit_decision = DialogueManager.decide(st, today=turn_today)
                                         edit_profile = resolve_voice_profile(edit_lang, preferred_voice)

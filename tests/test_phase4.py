@@ -357,3 +357,108 @@ def test_4c_merge_rules_precedence_hallucination_switch_and_validation():
     assert any(e.code == "date_in_past" for e in st3.validation_errors)
     assert "check_in" not in st3.slots
     assert "nights" not in st3.slots  # string "three" rejected by int type check
+
+
+# ---------------------------------------------------------------------------
+# 4D. Wiring across REST/WS, Telemetry & Outcomes Z1-Z6
+# ---------------------------------------------------------------------------
+
+def test_4d_wiring_telemetry_and_regex_hit_skips_llm_extractor(monkeypatch):
+    from fastapi.testclient import TestClient
+    import backend.final as final
+    import backend.llm_extract as lx
+
+    final.service_logs.clear()
+    final.session_manager.clear_all()
+    monkeypatch.setattr(final, "DEEPGRAM_API_KEY", "")
+    monkeypatch.setattr(final, "today_for", lambda *a, **kw: FROZEN_TODAY)
+
+    extract_calls = []
+    orig_extract_hybrid = lx.extract_hybrid
+
+    async def spy_extract_hybrid(state, text, today=None, lang=None, tz=None, groq_client=None, llm_call_fn=None):
+        return await orig_extract_hybrid(
+            state,
+            text,
+            today=today,
+            lang=lang,
+            tz=tz,
+            groq_client=groq_client,
+            llm_call_fn=fake_extract_llm,
+        )
+
+    async def fake_extract_llm(messages, **kwargs):
+        extract_calls.append(messages[-1]["content"])
+        txt = messages[-1]["content"]
+        if "Friday after next" in txt:
+            return '{"booking_type":"hotel","slots":{"check_in":"2026-12-25"},"is_correction":false,"is_confirmation":false}'
+        if "long weekend" in txt:
+            return '{"booking_type":"hotel","slots":{"guests":2,"city":"Goa","nights":3},"is_correction":false,"is_confirmation":false}'
+        return '{"booking_type":null,"slots":{},"is_correction":false,"is_confirmation":false}'
+
+    class FakeReplyGroq:
+        def stream(self, method, url, json=None, timeout=None):
+            class _R:
+                status_code = 200
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return False
+                async def aread(self): return b""
+                async def aiter_lines(self):
+                    yield 'data: {"choices":[{"delta":{"content":"Noted. How many nights will you stay?"}}]}'
+                    yield "data: [DONE]"
+            return _R()
+
+    async def fake_tts(text, speaker="astra", model_id="coda", lang="eng", speed=1.0):
+        return {"audio_base64": "UklGRg==", "latency_ms": 5.0}
+
+    monkeypatch.setattr(final, "extract_hybrid", spy_extract_hybrid)
+    monkeypatch.setattr(final, "get_groq_client", lambda: FakeReplyGroq())
+    monkeypatch.setattr(final, "run_tts_async", fake_tts)
+
+    with TestClient(final.app) as client:
+        # 1. Regex-hit turn MUST NOT call the LLM extractor (llm_extract_used == False)
+        r_hit = client.post("/api/concierge/chat", json={"text": "I need a hotel in Goa", "session_id": "s_4d_rest"})
+        assert r_hit.status_code == 200
+        assert len(extract_calls) == 0
+        det0 = final.service_logs[0]["details"]
+        assert det0["llm_extract_used"] is False
+        assert det0["llm_extract_slots"] == []
+
+        # 2. Z1 via WS + Z6 reconnect with same sid restoring check_in='2026-12-25' (inferred)
+        sid_z = "11112222333344445555666677778888"
+        with client.websocket_connect(f"/ws/voice?sid={sid_z}") as ws:
+            ws.send_json({"type": "text_input", "text": "I need a hotel in Goa"})
+            while ws.receive_json()["type"] != "turn_complete":
+                pass
+            assert len(extract_calls) == 0  # still 0!
+
+            # Indirect arrival date -> triggers LLM extractor -> check_in inferred in form_state
+            ws.send_json({"type": "text_input", "text": "we will be arriving the Friday after next"})
+            fs_z1 = ws.receive_json()
+            assert fs_z1["type"] == "form_state"
+            z1_map = {f["slot"]: f for f in fs_z1["fields"]}
+            assert z1_map["check_in"]["value"] == "2026-12-25"
+            assert z1_map["check_in"]["status"] == "inferred"
+            assert z1_map["nights"]["active"] is True
+            while ws.receive_json()["type"] != "turn_complete":
+                pass
+
+            assert len(extract_calls) == 1
+            det_z1 = final.service_logs[0]["details"]
+            assert det_z1["llm_extract_used"] is True
+            assert det_z1["llm_extract_slots"] == ["check_in"]
+            assert det_z1["llm_extract_failed"] is False
+
+        # Z6: Reconnect with same sid_z -> form_state restored with check_in inferred
+        with client.websocket_connect(f"/ws/voice?sid={sid_z}") as ws_re:
+            ws_re.send_json({"type": "form_sync"})
+            fs_re = ws_re.receive_json()
+            assert fs_re["type"] == "form_state"
+            re_map = {f["slot"]: f for f in fs_re["fields"]}
+            assert re_map["check_in"]["value"] == "2026-12-25"
+            assert re_map["check_in"]["status"] == "inferred"
+
+
+def test_outcomes_z1_through_z6_via_replay_llm():
+    from tests.replay_llm import run_phase4_scenarios
+    assert run_phase4_scenarios(verbose=False) is True
