@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 DialogueActionType = Literal[
     "clarify_booking_type",
     "resolve_conflict",
+    "report_validation_error",
     "ask_slot",
     "confirm_booking",
     "complete_booking",
@@ -139,6 +140,42 @@ _VALIDATION_PROMPTS: Dict[str, Dict[str, str]] = {
         "hin": "यह तारीख बीत चुकी है। आप आने वाली कौन-सी तारीख चाहेंगे?",
         "spa": "Esa fecha ya pasó. ¿Qué fecha futura prefiere?",
     },
+    "invalid_date": {
+        "eng": "I couldn't recognize a valid calendar date there. Which date would you like?",
+        "hin": "यह तारीख सही नहीं लग रही है। आप कौन-सी तारीख चाहेंगे?",
+        "spa": "No reconocí una fecha válida. ¿Qué fecha prefiere?",
+    },
+    "invalid_count": {
+        "eng": "That number is out of range. How many should I put down?",
+        "hin": "यह संख्या सही नहीं लग रही है। कृपया सही संख्या बताएं?",
+        "spa": "Ese número no es válido. ¿Cuántos debo anotar?",
+    },
+    "same_origin_destination": {
+        "eng": "Origin and destination cannot be the same. Which destination would you like?",
+        "hin": "शुरुआती शहर और गंतव्य एक नहीं हो सकते। आप कहाँ जाना चाहते हैं?",
+        "spa": "El origen y el destino no pueden ser iguales. ¿Cuál es su destino?",
+    },
+    "unknown_place_format": {
+        "eng": "I didn't catch a valid city or place name. Which place should I put?",
+        "hin": "मुझे जगह का सही नाम नहीं मिला। कृपया शहर या स्थान का नाम बताएं?",
+        "spa": "No capté un nombre de lugar válido. ¿Qué ciudad o lugar prefiere?",
+    },
+}
+
+_SLOT_EXAMPLES: Dict[str, Dict[str, str]] = {
+    "check_in": {"eng": "12 December", "hin": "12 दिसंबर", "spa": "12 de diciembre"},
+    "check_out": {"eng": "15 December", "hin": "15 दिसंबर", "spa": "15 de diciembre"},
+    "date": {"eng": "12 December", "hin": "12 दिसंबर", "spa": "12 de diciembre"},
+    "return_date": {"eng": "15 December", "hin": "15 दिसंबर", "spa": "15 de diciembre"},
+    "city": {"eng": "Goa", "hin": "गोवा", "spa": "Madrid"},
+    "origin": {"eng": "Delhi", "hin": "दिल्ली", "spa": "Madrid"},
+    "destination": {"eng": "Mumbai", "hin": "मुंबई", "spa": "Barcelona"},
+    "pickup": {"eng": "Connaught Place", "hin": "कनॉट प्लेस", "spa": "Atocha"},
+    "dropoff": {"eng": "Delhi Airport", "hin": "दिल्ली एयरपोर्ट", "spa": "el aeropuerto"},
+    "pickup_time": {"eng": "5 pm", "hin": "शाम 5 बजे", "spa": "las 5"},
+    "nights": {"eng": "3 nights", "hin": "3 रातें", "spa": "3 noches"},
+    "passengers": {"eng": "2 passengers", "hin": "2 यात्री", "spa": "2 pasajeros"},
+    "guests": {"eng": "2 guests", "hin": "2 मेहमान", "spa": "2 huéspedes"},
 }
 
 
@@ -200,34 +237,15 @@ class DialogueManager:
                 directive="Acknowledge cancellation briefly and ask how else you can help.",
             )
 
-        # 2. Unresolved conflicts take priority (one clarification question at a time)
-        if state.conflicts:
-            conflict = state.conflicts[0]
-            state.last_question_slot = conflict.slot
-            state.last_question_value = None
-            question = cls._format_conflict_question(conflict.slot, conflict.existing_value, conflict.incoming_value, conflict.conflict_type, lang)
-            return DialogueDecision(
-                action="resolve_conflict",
-                language=lang,
-                booking_type=booking_type,  # type: ignore[arg-type]
-                target_slot=conflict.slot,
-                question=question,
-                is_complete=False,
-                ready_to_book=False,
-                missing_mandatory_slots=state.get_missing_slots(),
-                collected_slots=collected,
-                skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
-                directive=f"Ask only one short question to resolve the conflict on '{conflict.slot}': {question}",
-            )
-
-        # 2.5 Actionable date/range validation errors trigger a localized re-ask
+        # 2. Actionable validation errors fire BEFORE resolve_conflict / ask_slot and clear after speaking once
         for err in reversed(state.validation_errors):
             if err.code in _VALIDATION_PROMPTS:
                 state.last_question_slot = err.slot
                 state.last_question_value = None
                 question = _VALIDATION_PROMPTS[err.code][lang]
+                state.validation_errors.clear()
                 return DialogueDecision(
-                    action="ask_slot",
+                    action="report_validation_error",
                     language=lang,
                     booking_type=booking_type,  # type: ignore[arg-type]
                     target_slot=err.slot,
@@ -237,7 +255,43 @@ class DialogueManager:
                     missing_mandatory_slots=state.get_missing_slots(),
                     collected_slots=collected,
                     skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
-                    directive=f"Explain briefly and ask ONLY one question: {question}",
+                    directive=f"Explain the validation issue briefly and re-ask only one question: {question}",
+                )
+
+        # 2.5 Unresolved conflicts take priority (with 2-attempt deadlock exit)
+        conflict_kept_prefix = ""
+        if state.conflicts:
+            conflict = state.conflicts[0]
+            attempts = state.conflict_ask_counts.get(conflict.slot, 0)
+            if attempts >= 2:
+                kept_val = conflict.existing_value
+                state.conflicts = [c for c in state.conflicts if c.slot != conflict.slot]
+                state.conflict_ask_counts.pop(conflict.slot, None)
+                if lang == "hin":
+                    conflict_kept_prefix = f"ठीक है, हम {kept_val} ही रख रहे हैं। "
+                elif lang == "spa":
+                    conflict_kept_prefix = f"De acuerdo, mantenemos {kept_val}. "
+                else:
+                    conflict_kept_prefix = f"Keeping {kept_val}. "
+            else:
+                state.conflict_ask_counts[conflict.slot] = attempts + 1
+                state.last_question_slot = conflict.slot
+                state.last_question_value = None
+                question = cls._format_conflict_question(
+                    conflict.slot, conflict.existing_value, conflict.incoming_value, conflict.conflict_type, lang
+                )
+                return DialogueDecision(
+                    action="resolve_conflict",
+                    language=lang,
+                    booking_type=booking_type,  # type: ignore[arg-type]
+                    target_slot=conflict.slot,
+                    question=question,
+                    is_complete=False,
+                    ready_to_book=False,
+                    missing_mandatory_slots=state.get_missing_slots(),
+                    collected_slots=collected,
+                    skipped_optional_slots=cls._get_skipped_optional_slots(booking_type, collected),
+                    directive=f"Ask only one short question to resolve the conflict on '{conflict.slot}': {question}",
                 )
 
         # 3. User asked to modify a specific slot or location without providing the new value yet
@@ -288,15 +342,70 @@ class DialogueManager:
         )
         if missing or reask_slot:
             next_slot = missing[0] if missing else reask_slot  # type: ignore[assignment]
+            ask_num = state.ask_counts.get(next_slot, 0) + 1
+            state.ask_counts[next_slot] = ask_num
+            base_q = cls.get_slot_question(booking_type, next_slot, lang)
+            example = _SLOT_EXAMPLES.get(next_slot, {}).get(lang)
+
+            if ask_num == 1:
+                question = base_q
+            elif ask_num == 2:
+                if example:
+                    if lang == "hin":
+                        question = f"{base_q} उदाहरण के लिए, {example}।"
+                    elif lang == "spa":
+                        question = f"{base_q} Por ejemplo, {example}."
+                    else:
+                        question = f"{base_q} For example, {example}."
+                else:
+                    question = base_q
+            elif ask_num == 3:
+                ex_val = example or next_slot.replace("_", " ")
+                if lang == "hin":
+                    question = f"मुझे समझने में दिक्कत आ रही है। आप इसे फॉर्म में भी टाइप कर सकते हैं, या ऐसे बोलें जैसे {ex_val}।"
+                elif lang == "spa":
+                    question = f"Tengo problemas para entenderlo. También puede escribirlo en el formulario, o decirlo como {ex_val}."
+                else:
+                    question = f"I'm having trouble catching that. You can also type it in the form, or say it like {ex_val}."
+            elif ask_num == 4:
+                if lang == "hin":
+                    question = f"कृपया आखिरी बार {next_slot.replace('_', ' ')} बताएं या फॉर्म में भरें।"
+                elif lang == "spa":
+                    question = "Por favor, indíquelo una vez más o escríbalo en el formulario."
+                else:
+                    question = f"One last try — please say or type the {next_slot.replace('_', ' ')} in the form."
+            else:
+                state.last_question_slot = None
+                state.last_question_value = None
+                if lang == "hin":
+                    fallback_q = "कृपया फॉर्म में विवरण भरें या बताएं कि क्या आप फिर से शुरू करना चाहते हैं?"
+                elif lang == "spa":
+                    fallback_q = "Por favor complete los datos en el formulario o dígame si desea empezar de nuevo."
+                else:
+                    fallback_q = "Please enter the details in the form, or let me know if you'd like to start over."
+                return DialogueDecision(
+                    action="greet_or_assist",
+                    language=lang,
+                    booking_type=booking_type,  # type: ignore[arg-type]
+                    target_slot=None,
+                    question=f"{conflict_kept_prefix}{fallback_q}",
+                    is_complete=False,
+                    ready_to_book=False,
+                    missing_mandatory_slots=missing,
+                    collected_slots=collected,
+                    skipped_optional_slots=skipped_optional,
+                    directive=f"Do not repeat the slot question again. Offer the form or starting over: {fallback_q}",
+                )
+
             state.last_question_slot = next_slot
             state.last_question_value = None
-            question = cls.get_slot_question(booking_type, next_slot, lang)
+            full_q = f"{conflict_kept_prefix}{question}"
             return DialogueDecision(
                 action="ask_slot",
                 language=lang,
                 booking_type=booking_type,  # type: ignore[arg-type]
                 target_slot=next_slot,
-                question=question,
+                question=full_q,
                 is_complete=False,
                 ready_to_book=False,
                 missing_mandatory_slots=missing,
@@ -304,7 +413,7 @@ class DialogueManager:
                 skipped_optional_slots=skipped_optional,
                 directive=(
                     f"Do NOT ask for already collected slots {list(collected.keys())} or optional slots {skipped_optional}. "
-                    f"Ask ONLY one question for '{next_slot}': {question}"
+                    f"Ask ONLY one question for '{next_slot}': {full_q}"
                 ),
             )
 
@@ -312,7 +421,7 @@ class DialogueManager:
         state.last_question_slot = None
         state.last_question_value = None
         if state.active_intent == "confirming":
-            question = cls._format_complete_message(booking_type, collected, lang, today=eff_today)
+            question = f"{conflict_kept_prefix}{cls._format_complete_message(booking_type, collected, lang, today=eff_today)}"
             return DialogueDecision(
                 action="complete_booking",
                 language=lang,
@@ -330,7 +439,7 @@ class DialogueManager:
                 ),
             )
 
-        question = cls._format_confirmation_question(booking_type, collected, lang, today=eff_today)
+        question = f"{conflict_kept_prefix}{cls._format_confirmation_question(booking_type, collected, lang, today=eff_today)}"
         return DialogueDecision(
             action="confirm_booking",
             language=lang,

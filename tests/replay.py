@@ -112,6 +112,14 @@ def replay_utterances(
     for idx, text in enumerate(utterances, start=1):
         extraction: ExtractionResult = IntentSlotExtractor.extract(text, state=state, today=today)
         update_result: StateUpdateResult = state.apply_extraction(extraction, today=today)
+        err_list = [
+            f"{e.slot}={e.value!r} ({e.reason})"
+            for e in state.validation_errors[-3:]
+        ]
+        conflict_list = [
+            f"{c.conflict_type}:{c.slot}({c.existing_value!r} vs {c.incoming_value!r})"
+            for c in state.conflicts
+        ]
         decision: DialogueDecision = DialogueManager.decide(state, today=today)
 
         record = {
@@ -127,14 +135,6 @@ def replay_utterances(
         if verbose:
             extracted_pairs = [(u.slot, u.value) for u in extraction.slot_updates]
             applied_pairs = list(update_result.applied_slots.items())
-            err_list = [
-                f"{e.slot}={e.value!r} ({e.reason})"
-                for e in state.validation_errors[-3:]
-            ]
-            conflict_list = [
-                f"{c.conflict_type}:{c.slot}({c.existing_value!r} vs {c.incoming_value!r})"
-                for c in state.conflicts
-            ]
             print(f"  Turn {idx}: {text!r}")
             print(
                 f"    extracted: intent={extraction.intent}, lang={extraction.language}, "

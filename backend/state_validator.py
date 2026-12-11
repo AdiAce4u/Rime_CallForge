@@ -95,7 +95,7 @@ class SlotValidator:
 
         if slot in _LOCATION_SLOTS:
             ok, val, reason = cls._validate_location(value)
-            return ok, val, reason, None if ok else "invalid_location"
+            return ok, val, reason, None if ok else "unknown_place_format"
         if slot in _DATE_SLOTS:
             eff_today = today if today is not None else today_for()
             return cls._validate_date_or_time(

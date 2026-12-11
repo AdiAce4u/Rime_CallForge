@@ -360,12 +360,15 @@ def _verify_place(candidate: str) -> Optional[str]:
     return cleaned
 
 
-def _parse_int_token(token: str) -> Optional[int]:
+def _parse_int_token(token: str, min_val: int = 1, max_val: int = 99) -> Optional[int]:
     t = token.strip().lower()
     if t.isdigit():
         val = int(t)
-        return val if 1 <= val <= 99 else None
-    return _WORD_NUMBERS.get(t)
+        return val if min_val <= val <= max_val else None
+    val = _WORD_NUMBERS.get(t)
+    if val is not None and min_val <= val <= max_val:
+        return val
+    return None
 
 
 class IntentSlotExtractor:
@@ -880,6 +883,10 @@ class IntentSlotExtractor:
 
                 if iso_date:
                     _add(target_date_slot, iso_date, 0.92, corr=is_correction)
+                else:
+                    m_bad_iso = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", lower)
+                    if m_bad_iso:
+                        _add(target_date_slot, m_bad_iso.group(1), 0.92, corr=is_correction)
 
         # ---- C. Duration Phrases -> Nights (Hotel only) ----
         if booking_type == "hotel":
@@ -914,7 +921,7 @@ class IntentSlotExtractor:
                     dur_text,
                 )
                 if m_nights:
-                    n_val = _parse_int_token(m_nights.group(1))
+                    n_val = _parse_int_token(m_nights.group(1), min_val=0, max_val=999)
                     if n_val is not None:
                         nights_val = n_val
 
@@ -928,7 +935,7 @@ class IntentSlotExtractor:
             lower,
         )
         if m_pax:
-            p_val = _parse_int_token(m_pax.group(1))
+            p_val = _parse_int_token(m_pax.group(1), min_val=0, max_val=999)
             if p_val is not None:
                 _add("guests" if booking_type == "hotel" else "passengers", p_val, 0.95, corr=is_correction)
 

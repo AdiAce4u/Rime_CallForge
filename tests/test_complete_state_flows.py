@@ -278,11 +278,11 @@ def test_7_missing_invalid_and_conflicting_booking_information():
     assert st.update_slot("date", "2026-02-30") is False
     assert st.update_slot("passengers", 0) is False
 
-    # Same origin & destination triggers cross_slot_conflict
+    # Same origin & destination triggers cross_slot_conflict and report_validation_error
     st.process_user_utterance("from Delhi to Delhi tomorrow")
     assert any(c.conflict_type == "cross_slot_conflict" for c in st.conflicts)
     d_conf = DialogueManager.decide(st)
-    assert d_conf.action == "resolve_conflict"
+    assert d_conf.action == "report_validation_error"
     assert d_conf.is_complete is False
 
     # Fix conflict via explicit correction -> conflict clears, booking completes

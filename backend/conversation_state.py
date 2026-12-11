@@ -66,6 +66,8 @@ class ConversationState:
     pending_modification_slot: Optional[str] = None
     last_question_slot: Optional[str] = None
     last_question_value: Any = None
+    ask_counts: Dict[str, int] = field(default_factory=dict)
+    conflict_ask_counts: Dict[str, int] = field(default_factory=dict)
     archived_bookings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _last_transcript_norm: str = ""
     _last_transcript_ts: float = 0.0
@@ -144,6 +146,8 @@ class ConversationState:
         self.derived_slots.clear()
         self.last_question_slot = None
         self.last_question_value = None
+        self.ask_counts.clear()
+        self.conflict_ask_counts.clear()
         self.conflicts = [c for c in self.conflicts if c.slot in valid_keys]
         if self.active_intent == "idle":
             self.active_intent = "booking"
@@ -298,6 +302,9 @@ class ConversationState:
 
         self.slots[slot] = clean_val
         self.derived_slots.discard(slot)
+        self.ask_counts.pop(slot, None)
+        if not any(c.slot == slot for c in self.conflicts):
+            self.conflict_ask_counts.pop(slot, None)
         if confirmed:
             self.confirmed_slots.add(slot)
             self.slot_statuses[slot] = "confirmed"
@@ -381,6 +388,8 @@ class ConversationState:
         self.pending_modification_slot = None
         self.last_question_slot = None
         self.last_question_value = None
+        self.ask_counts.clear()
+        self.conflict_ask_counts.clear()
         self.archived_bookings.clear()
         self._last_transcript_norm = ""
         self._last_transcript_ts = 0.0
@@ -498,6 +507,15 @@ class ConversationState:
         for cc in cross_conflicts:
             if not any(c.slot == cc.slot and c.conflict_type == cc.conflict_type and c.incoming_value == cc.incoming_value for c in self.conflicts):
                 self.conflicts.append(cc)
+            if cc.slot in ("destination", "dropoff"):
+                self.validation_errors.append(
+                    ValidationIssue(
+                        slot=cc.slot,
+                        value=cc.incoming_value,
+                        reason=cc.message,
+                        code="same_origin_destination",
+                    )
+                )
 
         if self.booking_type and self.is_ready_to_confirm() and extraction.is_confirmation and not extraction.is_correction:
             self.active_intent = "confirming"
@@ -623,6 +641,7 @@ class ConversationState:
             "pending_modification_slot": self.pending_modification_slot,
             "last_question_slot": self.last_question_slot,
             "last_question_value": self.last_question_value,
+            "ask_counts": dict(self.ask_counts),
             "conflicts": [c.model_dump() for c in self.conflicts],
             "validation_errors": [e.model_dump() for e in self.validation_errors],
         }

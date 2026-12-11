@@ -156,7 +156,7 @@ def test_outcome_g_edge_cases_and_validation_reask():
     assert st_err.slots["check_in"] == "2026-12-12"
     assert any(e.code == "checkout_before_checkin" for e in st_err.validation_errors)
     decision = DialogueManager.decide(st_err, today=FROZEN_TODAY)
-    assert decision.action == "ask_slot"
+    assert decision.action == "report_validation_error"
     assert "after check-in" in decision.question.lower()
 
 
@@ -335,3 +335,96 @@ def test_4b_confirmed_vs_inferred():
     assert st.slots["check_in"] == "2026-12-14"
     assert st.slots["nights"] == 1
     assert st.slots["check_out"] == "2026-12-15"
+
+
+def test_4c_speak_validation_errors_and_g3_followup():
+    # 1. ISO past date -> report_validation_error in session language (eng / hin / spa), cleared after spoken once
+    for lang_utter, bad_date, expected_sub in (
+        ("Book a flight from Delhi to Mumbai", "2026-12-01", "passed"),
+        ("मुझे दिल्ली से मुंबई के लिए फ़्लाइट चाहिए", "2026-12-01", "बीत"),
+        ("Quiero reservar un vuelo de Madrid a Barcelona", "2026-12-01", "pasó"),
+    ):
+        st = ConversationState(session_id=f"4c_past_{expected_sub}")
+        st.process_user_utterance(lang_utter, today=FROZEN_TODAY)
+        st.process_user_utterance(bad_date, today=FROZEN_TODAY)
+        assert any(e.code == "date_in_past" for e in st.last_update_result.validation_errors)
+        d_err = DialogueManager.decide(st, today=FROZEN_TODAY)
+        assert d_err.action == "report_validation_error"
+        assert d_err.target_slot == "date"
+        assert expected_sub in d_err.question.lower() or expected_sub in d_err.question
+        # Cleared after being spoken once
+        d_next = DialogueManager.decide(st, today=FROZEN_TODAY)
+        assert d_next.action == "ask_slot"
+
+    # 2. origin == destination -> same_origin_destination
+    st_same = ConversationState(session_id="4c_same")
+    st_same.process_user_utterance("flight from Delhi to Delhi tomorrow", today=FROZEN_TODAY)
+    assert any(e.code == "same_origin_destination" for e in st_same.last_update_result.validation_errors)
+    d_same = DialogueManager.decide(st_same, today=FROZEN_TODAY)
+    assert d_same.action == "report_validation_error"
+    assert d_same.target_slot == "destination"
+
+    # 3. Invalid date / invalid count / unknown_place_format
+    st_inv = ConversationState(session_id="4c_inv")
+    st_inv.process_user_utterance("Book a flight from Delhi to Mumbai on 2026-02-30", today=FROZEN_TODAY)
+    assert any(e.code == "invalid_date" for e in st_inv.last_update_result.validation_errors)
+    assert DialogueManager.decide(st_inv, today=FROZEN_TODAY).action == "report_validation_error"
+
+    st_cnt = ConversationState(session_id="4c_cnt")
+    st_cnt.process_user_utterance("Book a flight from Delhi to Mumbai tomorrow for 0 passengers", today=FROZEN_TODAY)
+    assert any(e.code == "invalid_count" for e in st_cnt.last_update_result.validation_errors)
+    assert DialogueManager.decide(st_cnt, today=FROZEN_TODAY).action == "report_validation_error"
+
+    st_plc = ConversationState(session_id="4c_plc")
+    st_plc.set_booking_type("hotel")
+    assert st_plc.update_slot("city", "1", today=FROZEN_TODAY) is False
+    assert st_plc.validation_errors[-1].code == "unknown_place_format"
+    assert DialogueManager.decide(st_plc, today=FROZEN_TODAY).action == "report_validation_error"
+
+    # 4. G3 follow-up: rejected "check out on the 10th", then "the 16th" -> check_out=2026-12-16, nights=4, confirm_booking
+    st_g3 = ConversationState(session_id="4c_g3")
+    st_g3.process_user_utterance("hotel in Goa from December 12", today=FROZEN_TODAY)
+    st_g3.process_user_utterance("check out on the 10th", today=FROZEN_TODAY)
+    d_rej = DialogueManager.decide(st_g3, today=FROZEN_TODAY)
+    assert d_rej.action == "report_validation_error"
+    assert d_rej.target_slot == "check_out"
+
+    st_g3.process_user_utterance("the 16th", today=FROZEN_TODAY)
+    assert st_g3.slots["check_out"] == "2026-12-16"
+    assert st_g3.slots["nights"] == 4
+    assert st_g3.get_missing_slots() == []
+    d_done = DialogueManager.decide(st_g3, today=FROZEN_TODAY)
+    assert d_done.action == "confirm_booking"
+
+
+def test_4d_reask_cap_and_conflict_deadlock():
+    # Three consecutive empty extractions for check_in give three different question texts
+    st = ConversationState(session_id="4d_reask")
+    st.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    d1 = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert d1.target_slot == "check_in"
+    st.process_user_utterance("um", today=FROZEN_TODAY)
+    d2 = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert d2.target_slot == "check_in"
+    st.process_user_utterance("uh", today=FROZEN_TODAY)
+    d3 = DialogueManager.decide(st, today=FROZEN_TODAY)
+    assert d3.target_slot == "check_in"
+    assert len({d1.question, d2.question, d3.question}) == 3
+    assert "for example" in d2.question.lower()
+    assert "trouble" in d3.question.lower() or "form" in d3.question.lower()
+
+    # Conflict deadlock exits after 2 unanswered resolve_conflict attempts
+    cf = ConversationState(session_id="4d_conflict")
+    cf.process_user_utterance("Book a flight from Delhi to Mumbai tomorrow", today=FROZEN_TODAY)
+    cf.process_user_utterance("Book a flight to Pune", today=FROZEN_TODAY)
+    c1 = DialogueManager.decide(cf, today=FROZEN_TODAY)
+    assert c1.action == "resolve_conflict"
+    cf.process_user_utterance("um", today=FROZEN_TODAY)
+    c2 = DialogueManager.decide(cf, today=FROZEN_TODAY)
+    assert c2.action == "resolve_conflict"
+    cf.process_user_utterance("uh", today=FROZEN_TODAY)
+    c3 = DialogueManager.decide(cf, today=FROZEN_TODAY)
+    assert cf.conflicts == []
+    assert cf.slots["destination"] == "Mumbai"
+    assert c3.action == "confirm_booking"
+    assert "Mumbai" in c3.question
