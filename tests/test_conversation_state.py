@@ -56,11 +56,11 @@ def test_update_and_correction_unconfirms_modified_slot():
     state.process_user_utterance("Yes")
     assert "destination" in state.confirmed_slots
 
-    # User corrects destination
+    # User corrects destination (explicitly stated correction is confirmed)
     state.process_user_utterance("Actually change destination to Pune")
     assert state.active_intent == "modifying"
     assert state.slots["destination"] == "Pune"
-    assert "destination" not in state.confirmed_slots
+    assert "destination" in state.confirmed_slots
     assert "origin" in state.confirmed_slots
     assert state.correction_history == [{"slot": "destination", "old_value": "Mumbai", "new_value": "Pune"}]
 
@@ -256,37 +256,27 @@ def test_state_validation_layer_dates_pax_and_fields():
 def test_inferred_vs_confirmed_conflicts_and_unrelated_preservation():
     state = ConversationState(session_id="conf_1")
 
-    # Turn 1: Extracted values start as 'inferred' (not confirmed)
+    # Turn 1: Explicitly extracted values start as 'confirmed'
     tomorrow_iso = (today_for(state) + timedelta(days=1)).isoformat()
     state.extract_and_update("Book a flight from Delhi to Mumbai tomorrow")
-    assert state.get_inferred_slots() == {
-        "origin": "Delhi",
-        "destination": "Mumbai",
-        "date": tomorrow_iso,
-    }
-    assert state.get_confirmed_slots() == {}
-
-    # Turn 2: User confirms collected values -> transitions to 'confirmed'
-    state.extract_and_update("Yes, confirm")
-    assert state.get_inferred_slots() == {}
     assert state.get_confirmed_slots() == {
-        "date": tomorrow_iso,
-        "destination": "Mumbai",
         "origin": "Delhi",
+        "destination": "Mumbai",
+        "date": tomorrow_iso,
     }
+    assert state.get_inferred_slots() == {}
 
-    # Turn 3: Contradiction without explicit correction -> conflict detected, confirmed value preserved
+    # Turn 2: Contradiction without explicit correction -> conflict detected, confirmed value preserved
     state.extract_and_update("Book a flight to Pune")
     assert state.slots["destination"] == "Mumbai"
     assert any(c.conflict_type == "confirmed_slot_conflict" and c.slot == "destination" for c in state.conflicts)
     assert state.last_update_result.preserved_slots["origin"] == "Delhi"
     assert state.last_update_result.preserved_slots["date"] == tomorrow_iso
 
-    # Turn 4: Explicit correction -> updates destination to 'inferred', clears conflict, preserves unrelated confirmed slots
+    # Turn 3: Explicit correction -> updates destination, clears conflict, preserves unrelated confirmed slots
     state.extract_and_update("Actually change destination to Pune")
     assert state.slots["destination"] == "Pune"
-    assert "destination" in state.get_inferred_slots()
-    assert state.get_confirmed_slots() == {"date": tomorrow_iso, "origin": "Delhi"}
+    assert state.get_confirmed_slots() == {"date": tomorrow_iso, "destination": "Pune", "origin": "Delhi"}
     assert state.conflicts == []
 
     # Turn 5: Cross-slot conflict (origin == destination)

@@ -64,6 +64,8 @@ class ConversationState:
     last_extraction: Optional[ExtractionResult] = None
     last_update_result: Optional[StateUpdateResult] = None
     pending_modification_slot: Optional[str] = None
+    last_question_slot: Optional[str] = None
+    last_question_value: Any = None
     archived_bookings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _last_transcript_norm: str = ""
     _last_transcript_ts: float = 0.0
@@ -140,6 +142,8 @@ class ConversationState:
         self.slot_statuses = new_statuses
         self.confirmed_slots = new_confirmed
         self.derived_slots.clear()
+        self.last_question_slot = None
+        self.last_question_value = None
         self.conflicts = [c for c in self.conflicts if c.slot in valid_keys]
         if self.active_intent == "idle":
             self.active_intent = "booking"
@@ -375,6 +379,8 @@ class ConversationState:
         self.last_extraction = None
         self.last_update_result = None
         self.pending_modification_slot = None
+        self.last_question_slot = None
+        self.last_question_value = None
         self.archived_bookings.clear()
         self._last_transcript_norm = ""
         self._last_transcript_ts = 0.0
@@ -401,15 +407,32 @@ class ConversationState:
             self.last_update_result = result
             return result
 
+        prev_booking_type = self.booking_type
         if extraction.booking_type:
             self.set_booking_type(extraction.booking_type)
+        topic_changed = bool(extraction.booking_type and prev_booking_type and prev_booking_type != self.booking_type)
+
+        handled_last_q_yesno = False
+        reask_last_q_slot = False
+        if self.last_question_slot and self.last_question_value is not None and not extraction.slot_updates:
+            if extraction.is_confirmation:
+                self.confirm_slot(self.last_question_slot)
+                self.last_question_slot = None
+                self.last_question_value = None
+                handled_last_q_yesno = True
+            elif getattr(extraction, "is_negative", False):
+                self.slots.pop(self.last_question_slot, None)
+                self.confirmed_slots.discard(self.last_question_slot)
+                self.slot_statuses.pop(self.last_question_slot, None)
+                self.last_question_value = None
+                reask_last_q_slot = True
 
         if extraction.is_correction:
             self.active_intent = "modifying"
-        elif extraction.is_confirmation and self.booking_type:
+        elif extraction.is_confirmation and self.booking_type and not handled_last_q_yesno:
             self.confirm_all_collected()
             self.active_intent = "confirming" if self.is_ready_to_confirm() else "booking"
-        elif extraction.intent == "booking":
+        elif extraction.intent == "booking" or handled_last_q_yesno or reask_last_q_slot:
             self.active_intent = "booking"
         elif extraction.intent in ("inquiry", "unknown") and self.active_intent == "idle":
             self.active_intent = extraction.intent
@@ -424,7 +447,7 @@ class ConversationState:
             updated = self.update_slot(
                 upd.slot,
                 upd.value,
-                confirmed=False,
+                confirmed=True,
                 verified=upd.verified,
                 confidence=upd.confidence,
                 is_correction=bool(extraction.is_correction or upd.is_correction),
@@ -465,6 +488,10 @@ class ConversationState:
             self.pending_modification_slot = extraction.target_modification_slot
         elif not extraction.is_correction:
             self.pending_modification_slot = None
+
+        if topic_changed or (applied_slots and (not self.last_question_slot or self.last_question_slot in applied_slots or any(k != self.last_question_slot for k in applied_slots))):
+            self.last_question_slot = None
+            self.last_question_value = None
 
         # Re-evaluate cross-slot contradictions (e.g., origin == destination)
         cross_conflicts = SlotValidator.detect_cross_slot_conflicts(self.get_collected_slots(), self.booking_type)
@@ -594,6 +621,8 @@ class ConversationState:
             "missing_slots": self.get_missing_slots(),
             "correction_history": list(self.correction_history),
             "pending_modification_slot": self.pending_modification_slot,
+            "last_question_slot": self.last_question_slot,
+            "last_question_value": self.last_question_value,
             "conflicts": [c.model_dump() for c in self.conflicts],
             "validation_errors": [e.model_dump() for e in self.validation_errors],
         }

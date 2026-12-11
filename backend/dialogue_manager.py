@@ -186,6 +186,8 @@ class DialogueManager:
 
         # 1. Cancellation intent
         if state.active_intent == "canceling":
+            state.last_question_slot = None
+            state.last_question_value = None
             question = _GENERAL_PROMPTS["handle_cancellation"][lang]
             return DialogueDecision(
                 action="handle_cancellation",
@@ -201,6 +203,8 @@ class DialogueManager:
         # 2. Unresolved conflicts take priority (one clarification question at a time)
         if state.conflicts:
             conflict = state.conflicts[0]
+            state.last_question_slot = conflict.slot
+            state.last_question_value = None
             question = cls._format_conflict_question(conflict.slot, conflict.existing_value, conflict.incoming_value, conflict.conflict_type, lang)
             return DialogueDecision(
                 action="resolve_conflict",
@@ -219,6 +223,8 @@ class DialogueManager:
         # 2.5 Actionable date/range validation errors trigger a localized re-ask
         for err in reversed(state.validation_errors):
             if err.code in _VALIDATION_PROMPTS:
+                state.last_question_slot = err.slot
+                state.last_question_value = None
                 question = _VALIDATION_PROMPTS[err.code][lang]
                 return DialogueDecision(
                     action="ask_slot",
@@ -237,6 +243,8 @@ class DialogueManager:
         # 3. User asked to modify a specific slot or location without providing the new value yet
         pending_mod = getattr(state, "pending_modification_slot", None)
         if booking_type and pending_mod:
+            state.last_question_slot = None if pending_mod == "location" else pending_mod
+            state.last_question_value = None
             question = cls._format_modification_question(pending_mod, lang)
             return DialogueDecision(
                 action="ask_slot",
@@ -254,6 +262,8 @@ class DialogueManager:
 
         # 4. Booking type not yet identified
         if not booking_type:
+            state.last_question_slot = None
+            state.last_question_value = None
             question = _GENERAL_PROMPTS["clarify_booking_type"][lang]
             action: DialogueActionType = "greet_or_assist" if state.active_intent in ("idle", "inquiry") else "clarify_booking_type"
             return DialogueDecision(
@@ -267,12 +277,19 @@ class DialogueManager:
                 directive=f"Ask only one question to identify whether the user wants a flight, train, hotel, or cab: {question}",
             )
 
-        # 4. Determine missing mandatory slots (skipping all optional fields)
+        # 4. Determine missing mandatory slots (or re-ask rejected optional slot from last_question_slot)
         missing = state.get_missing_slots()
         skipped_optional = cls._get_skipped_optional_slots(booking_type, collected)
 
-        if missing:
-            next_slot = missing[0]
+        reask_slot = (
+            state.last_question_slot
+            if state.last_question_slot and state.slots.get(state.last_question_slot) in (None, "")
+            else None
+        )
+        if missing or reask_slot:
+            next_slot = missing[0] if missing else reask_slot  # type: ignore[assignment]
+            state.last_question_slot = next_slot
+            state.last_question_value = None
             question = cls.get_slot_question(booking_type, next_slot, lang)
             return DialogueDecision(
                 action="ask_slot",
@@ -292,6 +309,8 @@ class DialogueManager:
             )
 
         # 5. All mandatory slots collected and no conflicts -> booking information is complete!
+        state.last_question_slot = None
+        state.last_question_value = None
         if state.active_intent == "confirming":
             question = cls._format_complete_message(booking_type, collected, lang, today=eff_today)
             return DialogueDecision(

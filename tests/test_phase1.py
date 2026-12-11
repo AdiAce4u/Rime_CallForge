@@ -255,3 +255,83 @@ def test_place_cleaning_and_protected_cities():
     # End-to-end extraction keeps Rio de Janeiro intact
     res = IntentSlotExtractor.extract("I need a hotel in Rio de Janeiro from 12th to 15th December", today=FROZEN_TODAY)
     assert res.slots["city"] == "Rio de Janeiro"
+
+
+def test_4a_last_question_context():
+    # pending=nights, "three" -> nights=3
+    st_n = ConversationState(session_id="4a_nights")
+    st_n.process_user_utterance("hotel in Goa from December 12", today=FROZEN_TODAY)
+    d_n = DialogueManager.decide(st_n, today=FROZEN_TODAY)
+    assert d_n.target_slot == "nights"
+    assert st_n.last_question_slot == "nights"
+    st_n.process_user_utterance("three", today=FROZEN_TODAY)
+    assert st_n.slots["nights"] == 3
+
+    # pending=city, "Goa" -> city=Goa
+    st_c = ConversationState(session_id="4a_city")
+    st_c.process_user_utterance("I need a hotel", today=FROZEN_TODAY)
+    d_c = DialogueManager.decide(st_c, today=FROZEN_TODAY)
+    assert d_c.target_slot == "city"
+    assert st_c.last_question_slot == "city"
+    st_c.process_user_utterance("Goa", today=FROZEN_TODAY)
+    assert st_c.slots["city"] == "Goa"
+
+    # pending=passengers, "5" -> passengers=5 and NOT a date
+    st_p = ConversationState(session_id="4a_pax")
+    st_p.set_booking_type("flight")
+    st_p.last_question_slot = "passengers"
+    st_p.process_user_utterance("5", today=FROZEN_TODAY)
+    assert st_p.slots["passengers"] == 5
+    assert "date" not in st_p.slots
+
+    # After "Is that for 2 guests?", "no, 3" -> guests=3
+    st_g = ConversationState(session_id="4a_guests_no3")
+    st_g.set_booking_type("hotel")
+    st_g.update_slot("guests", 2, confirmed=False, today=FROZEN_TODAY)
+    st_g.last_question_slot = "guests"
+    st_g.last_question_value = 2
+    st_g.process_user_utterance("no, 3", today=FROZEN_TODAY)
+    assert st_g.slots["guests"] == 3
+
+    # Bare "yes" confirms last_question_value; bare "no" clears it and re-asks
+    st_y = ConversationState(session_id="4a_guests_yes")
+    st_y.set_booking_type("hotel")
+    st_y.update_slot("guests", 2, confirmed=False, today=FROZEN_TODAY)
+    st_y.last_question_slot = "guests"
+    st_y.last_question_value = 2
+    st_y.process_user_utterance("yes", today=FROZEN_TODAY)
+    assert "guests" in st_y.confirmed_slots
+    assert st_y.last_question_slot is None
+
+    st_no = ConversationState(session_id="4a_guests_no")
+    st_no.set_booking_type("hotel")
+    st_no.update_slot("city", "Goa", confirmed=True, today=FROZEN_TODAY)
+    st_no.update_slot("check_in", "2026-12-12", confirmed=True, today=FROZEN_TODAY)
+    st_no.update_slot("nights", 2, confirmed=True, today=FROZEN_TODAY)
+    st_no.update_slot("guests", 2, confirmed=False, today=FROZEN_TODAY)
+    st_no.last_question_slot = "guests"
+    st_no.last_question_value = 2
+    st_no.process_user_utterance("no", today=FROZEN_TODAY)
+    assert "guests" not in st_no.slots
+    assert DialogueManager.decide(st_no, today=FROZEN_TODAY).target_slot == "guests"
+
+
+def test_4b_confirmed_vs_inferred():
+    st = ConversationState(session_id="4b_conf")
+    st.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
+    st.process_user_utterance("from 12th to 15th December", today=FROZEN_TODAY)
+    assert st.slot_statuses["city"] == "confirmed"
+    assert st.slot_statuses["check_in"] == "confirmed"
+    assert st.slot_statuses["check_out"] == "confirmed"
+    assert st.slot_statuses["nights"] == "inferred"
+
+    # Offhand later date without correction cue does NOT overwrite confirmed check_in
+    st.process_user_utterance("December 14th", today=FROZEN_TODAY)
+    assert st.slots["check_in"] == "2026-12-12"
+    assert any(c.conflict_type == "confirmed_slot_conflict" and c.slot == "check_in" for c in st.conflicts)
+
+    # Explicit correction wins and recomputes derived nights
+    st.process_user_utterance("change check-in to the 14th", today=FROZEN_TODAY)
+    assert st.slots["check_in"] == "2026-12-14"
+    assert st.slots["nights"] == 1
+    assert st.slots["check_out"] == "2026-12-15"

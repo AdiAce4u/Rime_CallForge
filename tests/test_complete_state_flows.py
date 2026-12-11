@@ -80,7 +80,7 @@ def test_2_user_corrections_to_previously_provided_details():
     # Correct origin, destination, date, and passengers incrementally
     st.process_user_utterance("change from Delhi to Bangalore")
     assert st.slots["origin"] == "Bangalore"
-    assert "origin" in st.get_inferred_slots()
+    assert "origin" in st.get_confirmed_slots()
     assert st.slots["destination"] == "Mumbai"
 
     st.process_user_utterance("actually change destination to Pune")

@@ -91,7 +91,11 @@ _CANCEL_CUES = (
 _CONFIRM_CUES = frozenset({
     "yes", "yeah", "yep", "correct", "right", "confirm", "confirmed", "ok", "okay",
     "sure", "proceed", "book it", "go ahead", "haan", "ha", "हाँ", "जी", "सही",
-    "sí", "si", "claro", "confirmo", "adelante",
+    "ठीक है", "sí", "si", "claro", "confirmo", "adelante",
+})
+
+_NEGATIVE_CUES = frozenset({
+    "no", "nope", "nah", "nahi", "nahin", "नहीं", "ना",
 })
 
 _BOOKING_VERBS = frozenset({
@@ -246,6 +250,7 @@ class ExtractionResult(BaseModel):
     corrections: List[SlotCorrection] = Field(default_factory=list)
     is_confirmation: bool = False
     is_correction: bool = False
+    is_negative: bool = False
     target_modification_slot: Optional[str] = None
     pending_date_range: Optional[Tuple[str, str]] = None
     rejected_date_range: Optional[Dict[str, str]] = None
@@ -392,10 +397,11 @@ class IntentSlotExtractor:
         explicit_type = cls._detect_booking_type(lower)
         active_type = explicit_type or (state.booking_type if state else None)
 
-        # 2. Detect intent signals (canceling, correction, confirmation, inquiry)
+        # 2. Detect intent signals (canceling, correction, confirmation, negative, inquiry)
         is_canceling = any(cue in lower for cue in _CANCEL_CUES) and not explicit_type
         is_correction = any(cue in lower for cue in _CORRECTION_CUES)
-        is_confirmation = bool(words.intersection(_CONFIRM_CUES)) and not is_correction and not is_canceling
+        is_negative = bool(words.intersection(_NEGATIVE_CUES))
+        is_confirmation = bool(words.intersection(_CONFIRM_CUES)) and not is_correction and not is_canceling and not is_negative
 
         # 3. Extract raw candidate slots using multilingual patterns + incremental missing-slot context
         range_meta: Dict[str, Any] = {}
@@ -467,6 +473,7 @@ class IntentSlotExtractor:
             corrections=corrections,
             is_confirmation=is_confirmation,
             is_correction=is_correction,
+            is_negative=is_negative,
             target_modification_slot=target_mod_slot,
             pending_date_range=pending_range,
             rejected_date_range=rejected_range,
@@ -552,7 +559,10 @@ class IntentSlotExtractor:
         # ---- A00. Date-Range Patterns (checked BEFORE single-date and route patterns!) ----
         pending_slot: Optional[str] = None
         if state is not None:
-            pending_slot = getattr(state, "pending_modification_slot", None)
+            pending_slot = (
+                getattr(state, "last_question_slot", None)
+                or getattr(state, "pending_modification_slot", None)
+            )
             if not pending_slot:
                 missing_now = state.get_missing_slots()
                 if missing_now:
@@ -802,19 +812,30 @@ class IntentSlotExtractor:
                     if d_val:
                         _add(dest_key, d_val, 0.9)
 
-        # ---- B. Single Date & Time Extraction (EN / HI / ES; skipped if range matched) ----
-        if matched_range is None and (range_meta is None or "rejected_date_range" not in range_meta):
+        # ---- B. Single Date & Time Extraction (EN / HI / ES; skipped if range matched or pending slot is numeric) ----
+        is_bare_numeric_reply = False
+        if state is not None and pending_slot in ("nights", "passengers", "guests"):
+            stripped_num = re.sub(r"^(?:no|nope|nahi|nahin|नहीं|ना)[\s,]+", "", lower.strip())
+            num_toks = re.findall(r"[\w\u0900-\u097F]+", normalize_digits(stripped_num))
+            if len(num_toks) == 1 and _parse_int_token(num_toks[0]) is not None:
+                is_bare_numeric_reply = True
+
+        if matched_range is None and not is_bare_numeric_reply and (range_meta is None or "rejected_date_range" not in range_meta):
             target_date_slot = date_key
             if booking_type == "hotel":
                 if re.search(r"\b(?:check[\s-]?out|checkout|salida)\b|चेक[\s-]?आउट", lower):
                     target_date_slot = "check_out"
                 elif re.search(r"\b(?:check[\s-]?in|checkin|entrada)\b|चेक[\s-]?इन", lower):
                     target_date_slot = "check_in"
+                elif pending_slot in ("check_in", "check_out") and not re.search(r"\b(?:check[\s-]?in|check[\s-]?out)\b", lower):
+                    target_date_slot = pending_slot
                 elif is_correction and state is not None and "check_out" in state.slots and "check_in" in state.slots:
                     target_date_slot = "check_out"
             elif booking_type in ("flight", "train"):
                 if re.search(r"\b(?:return|returning|regreso|vuelta)\b|वापसी|लौट", lower):
                     target_date_slot = "return_date"
+                elif pending_slot in ("date", "return_date"):
+                    target_date_slot = pending_slot
 
             if target_date_slot == "pickup_time":
                 m_time = re.search(
@@ -858,8 +879,7 @@ class IntentSlotExtractor:
                     iso_date = resolve_ordinal_with_anchor(raw, today=eff_today, anchor=anchor_dt)
 
                 if iso_date:
-                    existing_target = state is not None and target_date_slot in state.slots
-                    _add(target_date_slot, iso_date, 0.92, corr=bool(is_correction or existing_target))
+                    _add(target_date_slot, iso_date, 0.92, corr=is_correction)
 
         # ---- C. Duration Phrases -> Nights (Hotel only) ----
         if booking_type == "hotel":
@@ -936,7 +956,7 @@ class IntentSlotExtractor:
                     updates[pending_mod].is_correction = True
                 elif not updates:
                     if pending_mod in ("nights", "passengers", "guests"):
-                        tokens = re.findall(r"[\w\u0900-\u097F]+", lower)
+                        tokens = re.findall(r"[\w\u0900-\u097F]+", normalize_digits(lower))
                         if len(tokens) == 1:
                             num_val = _parse_int_token(tokens[0])
                             if num_val is not None:
@@ -948,21 +968,26 @@ class IntentSlotExtractor:
                             if place:
                                 _add(pending_mod, place, 0.85, corr=True)
 
-            missing = state.get_missing_slots()
-            if missing and not updates:
-                next_slot = missing[0]
-                if next_slot in ("nights", "passengers", "guests"):
-                    tokens = re.findall(r"[\w\u0900-\u097F]+", lower)
+            target_followup = getattr(state, "last_question_slot", None)
+            if not target_followup:
+                missing = state.get_missing_slots()
+                target_followup = missing[0] if missing else None
+
+            if target_followup and not updates:
+                if target_followup in ("nights", "passengers", "guests"):
+                    stripped_num = re.sub(r"^(?:no|nope|nahi|nahin|नहीं|ना)[\s,]+", "", lower.strip())
+                    tokens = re.findall(r"[\w\u0900-\u097F]+", normalize_digits(stripped_num))
                     if len(tokens) == 1:
                         num_val = _parse_int_token(tokens[0])
                         if num_val is not None:
-                            _add(next_slot, num_val, 0.85)
-                elif next_slot in ("origin", "destination", "city", "pickup", "dropoff"):
+                            is_neg_replace = stripped_num != lower.strip()
+                            _add(target_followup, num_val, 0.88, corr=is_neg_replace)
+                elif target_followup in ("origin", "destination", "city", "pickup", "dropoff"):
                     # Accept a clean standalone location reply (1-4 words, not a question or conversational filler)
                     first_word = re.split(r"\s+", lower.strip())[0] if lower.strip() else ""
                     if "?" not in raw and len(raw.split()) <= 4 and first_word not in _FOLLOWUP_NON_PLACE_STARTERS:
                         place = _verify_place(raw)
                         if place:
-                            _add(next_slot, place, 0.8)
+                            _add(target_followup, place, 0.85)
 
         return list(updates.values())
