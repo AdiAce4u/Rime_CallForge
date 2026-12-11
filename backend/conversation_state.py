@@ -7,12 +7,12 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 import asyncio
 import re
 import threading
 import time
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set, Tuple
 import weakref
 
 from backend.config import MAX_HISTORY_MESSAGES
@@ -56,6 +56,8 @@ class ConversationState:
     slots: Dict[str, Any] = field(default_factory=dict)
     slot_statuses: Dict[str, SlotStatus] = field(default_factory=dict)
     confirmed_slots: Set[str] = field(default_factory=set)
+    derived_slots: Set[str] = field(default_factory=set)
+    pending_date_range: Optional[Tuple[str, str]] = None
     correction_history: List[Dict[str, Any]] = field(default_factory=list)
     conflicts: List[StateConflict] = field(default_factory=list)
     validation_errors: List[ValidationIssue] = field(default_factory=list)
@@ -137,9 +139,64 @@ class ConversationState:
         self.slots = new_slots
         self.slot_statuses = new_statuses
         self.confirmed_slots = new_confirmed
+        self.derived_slots.clear()
         self.conflicts = [c for c in self.conflicts if c.slot in valid_keys]
         if self.active_intent == "idle":
             self.active_intent = "booking"
+
+    def derive_slots(self, changed_slots: Optional[Set[str]] = None) -> None:
+        """
+        Compute derived slots from collected values (e.g. hotel check_in + check_out <-> nights).
+        Derived values are marked 'inferred' and recomputed when a source slot is corrected.
+        """
+        if self.booking_type != "hotel":
+            return
+
+        changed = changed_slots or set()
+        ci_str = self.slots.get("check_in")
+        co_str = self.slots.get("check_out")
+        nights_val = self.slots.get("nights")
+
+        ci_date: Optional[date] = None
+        if isinstance(ci_str, str):
+            try:
+                ci_date = date.fromisoformat(ci_str)
+            except ValueError:
+                ci_date = None
+
+        co_date: Optional[date] = None
+        if isinstance(co_str, str):
+            try:
+                co_date = date.fromisoformat(co_str)
+            except ValueError:
+                co_date = None
+
+        if ci_date is not None and co_date is not None:
+            diff = (co_date - ci_date).days
+            if diff > 0:
+                should_derive_nights = (
+                    nights_val is None
+                    or "nights" in self.derived_slots
+                    or (("check_in" in changed or "check_out" in changed) and "nights" not in changed and "check_out" not in self.derived_slots)
+                )
+                if should_derive_nights:
+                    self.slots["nights"] = diff
+                    self.slot_statuses["nights"] = "inferred"
+                    self.confirmed_slots.discard("nights")
+                    self.derived_slots.add("nights")
+
+        if ci_date is not None and isinstance(nights_val, int) and nights_val > 0:
+            should_derive_checkout = (
+                co_str is None
+                or "check_out" in self.derived_slots
+                or ("nights" in changed and "check_out" not in changed)
+            )
+            if should_derive_checkout:
+                new_co = (ci_date + timedelta(days=nights_val)).isoformat()
+                self.slots["check_out"] = new_co
+                self.slot_statuses["check_out"] = "inferred"
+                self.confirmed_slots.discard("check_out")
+                self.derived_slots.add("check_out")
 
     def update_slot(
         self,
@@ -150,6 +207,7 @@ class ConversationState:
         confidence: float = 1.0,
         is_correction: bool = False,
         today: Optional[date] = None,
+        run_derive: bool = True,
     ) -> bool:
         """
         Validate and update a single slot value.
@@ -173,15 +231,33 @@ class ConversationState:
             language=self.language,
         )
         if not is_valid:
+            if err_code == "date_in_past" and isinstance(value, str):
+                ord_ok, ord_reason, ord_code = SlotValidator.validate_date_ordering(
+                    slot, value.strip(), self.slots, booking_type=self.booking_type
+                )
+                if not ord_ok:
+                    err_reason = ord_reason
+                    err_code = ord_code
             self.validation_errors.append(
                 ValidationIssue(slot=slot, value=value, reason=err_reason or "Invalid value.", code=err_code)
             )
             return False
 
+        if isinstance(clean_val, str):
+            ord_ok, ord_reason, ord_code = SlotValidator.validate_date_ordering(
+                slot, clean_val, self.slots, booking_type=self.booking_type
+            )
+            if not ord_ok:
+                self.validation_errors.append(
+                    ValidationIssue(slot=slot, value=clean_val, reason=ord_reason or "Invalid date ordering.", code=ord_code)
+                )
+                return False
+
         prev_val = self.slots.get(slot)
         if prev_val is not None and prev_val != clean_val:
             # Confirmed slot contradicted without explicit correction -> flag conflict and preserve confirmed value
-            if slot in self.confirmed_slots and not is_correction:
+            # Derived slots never block a correction of their source or themselves.
+            if slot in self.confirmed_slots and slot not in self.derived_slots and not is_correction:
                 self.conflicts.append(
                     StateConflict(
                         slot=slot,
@@ -217,6 +293,7 @@ class ConversationState:
             self.conflicts = [c for c in self.conflicts if c.slot != slot]
 
         self.slots[slot] = clean_val
+        self.derived_slots.discard(slot)
         if confirmed:
             self.confirmed_slots.add(slot)
             self.slot_statuses[slot] = "confirmed"
@@ -225,6 +302,8 @@ class ConversationState:
                 self.slot_statuses[slot] = "confirmed"
             else:
                 self.slot_statuses[slot] = "inferred"
+        if run_derive:
+            self.derive_slots(changed_slots={slot})
         return True
 
     def update_slots(
@@ -273,7 +352,11 @@ class ConversationState:
         if not self.booking_type:
             return []
         required = BOOKING_SLOT_SCHEMAS[self.booking_type]["required"]
-        return [slot for slot in required if self.slots.get(slot) in (None, "")]
+        missing = [slot for slot in required if self.slots.get(slot) in (None, "")]
+        if self.booking_type == "hotel" and "nights" in missing:
+            if self.slots.get("check_in") not in (None, "") and self.slots.get("check_out") not in (None, ""):
+                missing.remove("nights")
+        return missing
 
     def is_ready_to_confirm(self) -> bool:
         return bool(self.booking_type) and len(self.get_missing_slots()) == 0 and len(self.conflicts) == 0
@@ -284,6 +367,8 @@ class ConversationState:
         self.slots.clear()
         self.slot_statuses.clear()
         self.confirmed_slots.clear()
+        self.derived_slots.clear()
+        self.pending_date_range = None
         self.correction_history.clear()
         self.conflicts.clear()
         self.validation_errors.clear()
@@ -344,9 +429,35 @@ class ConversationState:
                 confidence=upd.confidence,
                 is_correction=bool(extraction.is_correction or upd.is_correction),
                 today=eff_today,
+                run_derive=False,
             )
             if updated:
                 applied_slots[upd.slot] = self.slots[upd.slot]
+
+        if extraction.rejected_date_range:
+            rej = extraction.rejected_date_range
+            self.validation_errors.append(
+                ValidationIssue(
+                    slot=rej.get("slot", "check_out"),
+                    value=rej.get("value", ""),
+                    reason=rej.get("reason", "Invalid date range."),
+                    code=rej.get("code"),
+                )
+            )
+
+        if extraction.pending_date_range:
+            if not self.booking_type:
+                self.pending_date_range = extraction.pending_date_range
+            else:
+                self._apply_pending_date_range(extraction.pending_date_range, applied_slots, eff_today)
+
+        if self.booking_type and self.pending_date_range:
+            pending_pair = self.pending_date_range
+            self.pending_date_range = None
+            self._apply_pending_date_range(pending_pair, applied_slots, eff_today)
+
+        if applied_slots or (self.booking_type == "hotel" and self.slots.get("check_in")):
+            self.derive_slots(changed_slots=set(applied_slots.keys()))
 
         if applied_slots:
             self.pending_modification_slot = None
@@ -381,6 +492,47 @@ class ConversationState:
         )
         self.last_update_result = result
         return result
+
+    def _apply_pending_date_range(
+        self,
+        pair: Tuple[str, str],
+        applied_slots: Dict[str, Any],
+        eff_today: date,
+    ) -> None:
+        start_iso, end_iso = pair
+        if self.booking_type == "hotel":
+            if end_iso <= start_iso:
+                self.validation_errors.append(
+                    ValidationIssue(
+                        slot="check_out",
+                        value=end_iso,
+                        reason="Check-out date must be after check-in date.",
+                        code="checkout_before_checkin",
+                    )
+                )
+                return
+            if self.update_slot("check_in", start_iso, today=eff_today, run_derive=False):
+                applied_slots["check_in"] = self.slots["check_in"]
+            if self.update_slot("check_out", end_iso, today=eff_today, run_derive=False):
+                applied_slots["check_out"] = self.slots["check_out"]
+        elif self.booking_type in ("flight", "train"):
+            if end_iso < start_iso:
+                self.validation_errors.append(
+                    ValidationIssue(
+                        slot="return_date",
+                        value=end_iso,
+                        reason="Return date cannot be earlier than departure date.",
+                        code="return_before_departure",
+                    )
+                )
+                return
+            if self.update_slot("date", start_iso, today=eff_today, run_derive=False):
+                applied_slots["date"] = self.slots["date"]
+            if self.update_slot("return_date", end_iso, today=eff_today, run_derive=False):
+                applied_slots["return_date"] = self.slots["return_date"]
+        elif self.booking_type == "cab":
+            if self.update_slot("pickup_time", start_iso, today=eff_today, run_derive=False):
+                applied_slots["pickup_time"] = self.slots["pickup_time"]
 
     def extract_and_update(
         self,

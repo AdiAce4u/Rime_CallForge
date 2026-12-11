@@ -212,6 +212,40 @@ class SlotValidator:
         return True, iso, None, None
 
     @classmethod
+    def validate_date_ordering(
+        cls,
+        slot: str,
+        clean_iso: str,
+        existing_slots: Dict[str, Any],
+        booking_type: Optional[str] = None,
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Validate ISO chronological ordering against already-collected start/end dates."""
+        try:
+            incoming = date.fromisoformat(clean_iso)
+        except (TypeError, ValueError):
+            return True, None, None
+
+        if slot == "check_out" or (booking_type == "hotel" and slot == "check_out"):
+            ci = existing_slots.get("check_in")
+            if isinstance(ci, str):
+                try:
+                    if incoming <= date.fromisoformat(ci):
+                        return False, "Check-out date must be after check-in date.", "checkout_before_checkin"
+                except ValueError:
+                    pass
+
+        if slot == "return_date":
+            dep = existing_slots.get("date")
+            if isinstance(dep, str):
+                try:
+                    if incoming < date.fromisoformat(dep):
+                        return False, "Return date cannot be earlier than departure date.", "return_before_departure"
+                except ValueError:
+                    pass
+
+        return True, None, None
+
+    @classmethod
     def detect_cross_slot_conflicts(
         cls,
         slots: Dict[str, Any],
@@ -248,25 +282,43 @@ class SlotValidator:
                     )
                 )
 
-        # Check return_date >= date or check_out >= check_in when ISO dates are present
-        for start_key, end_key in (("date", "return_date"), ("check_in", "check_out")):
-            s_val = slots.get(start_key)
-            e_val = slots.get(end_key)
-            if isinstance(s_val, str) and isinstance(e_val, str):
-                m_s = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", s_val)
-                m_e = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", e_val)
-                if m_s and m_e:
-                    d_s = datetime.strptime(m_s.group(1), "%Y-%m-%d").date()
-                    d_e = datetime.strptime(m_e.group(1), "%Y-%m-%d").date()
-                    if d_e < d_s:
-                        conflicts.append(
-                            StateConflict(
-                                slot=end_key,
-                                existing_value=s_val,
-                                incoming_value=e_val,
-                                conflict_type="cross_slot_conflict",
-                                message=f"{end_key} ('{e_val}') cannot be earlier than {start_key} ('{s_val}').",
-                            )
+        # Check return_date >= date and check_out > check_in when ISO dates are present
+        s_flight = slots.get("date")
+        e_flight = slots.get("return_date")
+        if isinstance(s_flight, str) and isinstance(e_flight, str):
+            m_s = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", s_flight)
+            m_e = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", e_flight)
+            if m_s and m_e:
+                d_s = datetime.strptime(m_s.group(1), "%Y-%m-%d").date()
+                d_e = datetime.strptime(m_e.group(1), "%Y-%m-%d").date()
+                if d_e < d_s:
+                    conflicts.append(
+                        StateConflict(
+                            slot="return_date",
+                            existing_value=s_flight,
+                            incoming_value=e_flight,
+                            conflict_type="cross_slot_conflict",
+                            message=f"return_date ('{e_flight}') cannot be earlier than date ('{s_flight}').",
                         )
+                    )
+
+        s_hotel = slots.get("check_in")
+        e_hotel = slots.get("check_out")
+        if isinstance(s_hotel, str) and isinstance(e_hotel, str):
+            m_s = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", s_hotel)
+            m_e = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", e_hotel)
+            if m_s and m_e:
+                d_s = datetime.strptime(m_s.group(1), "%Y-%m-%d").date()
+                d_e = datetime.strptime(m_e.group(1), "%Y-%m-%d").date()
+                if d_e <= d_s:
+                    conflicts.append(
+                        StateConflict(
+                            slot="check_out",
+                            existing_value=s_hotel,
+                            incoming_value=e_hotel,
+                            conflict_type="cross_slot_conflict",
+                            message=f"check_out ('{e_hotel}') must be after check_in ('{s_hotel}').",
+                        )
+                    )
 
         return conflicts
