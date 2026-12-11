@@ -343,8 +343,13 @@ class DialogueManager:
         )
         if missing or reask_slot:
             next_slot = missing[0] if missing else reask_slot  # type: ignore[assignment]
-            ask_num = state.ask_counts.get(next_slot, 0) + 1
-            state.ask_counts[next_slot] = ask_num
+            skip_inc = bool(getattr(state, "skip_reask_increment", False))
+            state.skip_reask_increment = False
+            if skip_inc:
+                ask_num = 1
+            else:
+                ask_num = state.ask_counts.get(next_slot, 0) + 1
+                state.ask_counts[next_slot] = ask_num
             base_q = cls.get_slot_question(booking_type, next_slot, lang)
             example = _SLOT_EXAMPLES.get(next_slot, {}).get(lang)
 

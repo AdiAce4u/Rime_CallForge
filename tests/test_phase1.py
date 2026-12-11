@@ -398,15 +398,24 @@ def test_4c_speak_validation_errors_and_g3_followup():
 
 
 def test_4d_reask_cap_and_conflict_deadlock():
-    # Three consecutive empty extractions for check_in give three different question texts
+    # Three consecutive substantive empty extractions for check_in give three different question texts
     st = ConversationState(session_id="4d_reask")
     st.process_user_utterance("I need a hotel in Goa", today=FROZEN_TODAY)
     d1 = DialogueManager.decide(st, today=FROZEN_TODAY)
     assert d1.target_slot == "check_in"
-    st.process_user_utterance("um", today=FROZEN_TODAY)
+
+    # Filler/backchannel utterances do NOT increment ask_counts; repeat 1st-ask normal question
+    for filler in ("um", "uh", "hmm", "ok", "haan"):
+        st.process_user_utterance(filler, today=FROZEN_TODAY)
+        d_fill = DialogueManager.decide(st, today=FROZEN_TODAY)
+        assert d_fill.question == d1.question
+        assert st.ask_counts.get("check_in", 0) == 1
+
+    # Substantive utterances that fail to extract check_in advance ask_counts (2nd -> example, 3rd -> difficulty/form)
+    st.process_user_utterance("I am not sure yet", today=FROZEN_TODAY)
     d2 = DialogueManager.decide(st, today=FROZEN_TODAY)
     assert d2.target_slot == "check_in"
-    st.process_user_utterance("uh", today=FROZEN_TODAY)
+    st.process_user_utterance("let me check my calendar", today=FROZEN_TODAY)
     d3 = DialogueManager.decide(st, today=FROZEN_TODAY)
     assert d3.target_slot == "check_in"
     assert len({d1.question, d2.question, d3.question}) == 3
@@ -419,10 +428,10 @@ def test_4d_reask_cap_and_conflict_deadlock():
     cf.process_user_utterance("Book a flight to Pune", today=FROZEN_TODAY)
     c1 = DialogueManager.decide(cf, today=FROZEN_TODAY)
     assert c1.action == "resolve_conflict"
-    cf.process_user_utterance("um", today=FROZEN_TODAY)
+    cf.process_user_utterance("I am not sure yet", today=FROZEN_TODAY)
     c2 = DialogueManager.decide(cf, today=FROZEN_TODAY)
     assert c2.action == "resolve_conflict"
-    cf.process_user_utterance("uh", today=FROZEN_TODAY)
+    cf.process_user_utterance("let me think about it", today=FROZEN_TODAY)
     c3 = DialogueManager.decide(cf, today=FROZEN_TODAY)
     assert cf.conflicts == []
     assert cf.slots["destination"] == "Mumbai"
@@ -434,44 +443,37 @@ def test_4e_commit_before_reply_task_and_ordered_commits(monkeypatch):
     import asyncio
     from fastapi.testclient import TestClient
     import backend.final as final
-    from backend.conversation_state import Session
 
-    # 1. Two rapid concurrent commits on the same session are queued and applied in order
-    async def _run_concurrent():
-        sess = Session(session_id="4e_order")
-        await asyncio.gather(
-            final._commit_turn_state(sess, "Book a flight from Delhi", "astra"),
-            final._commit_turn_state(sess, "to Mumbai 2026-12-20", "astra"),
-        )
-        return sess
-
-    sess_done = asyncio.run(_run_concurrent())
-    assert sess_done.state.booking_type == "flight"
-    assert sess_done.state.slots["origin"] == "Delhi"
-    assert sess_done.state.slots["destination"] == "Mumbai"
-    assert sess_done.state.slots["date"] == "2026-12-20"
-
-    # 2. Cancelling the reply task via barge-in right after commit preserves committed state
     monkeypatch.setattr(final, "DEEPGRAM_API_KEY", "")
     captured_sessions = []
     orig_commit = final._commit_turn_state
 
     async def spy_commit(session, user_text, preferred_voice):
-        captured_sessions.append(session)
+        if session not in captured_sessions:
+            captured_sessions.append(session)
         return await orig_commit(session, user_text, preferred_voice)
 
-    async def slow_stream(messages, clause_queue, telemetry, groq_client=None, fallback_text=None):
+    monkeypatch.setattr(final, "_commit_turn_state", spy_commit)
+
+    # 1. Cancelling a really running reply task right after commit preserves state
+    reply_running = asyncio.Event()
+    reply_cancelled = asyncio.Event()
+
+    async def running_then_cancellable_stream(messages, clause_queue, telemetry, groq_client=None, fallback_text=None):
+        reply_running.set()
         try:
             await clause_queue.put("First chunk.")
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            reply_cancelled.set()
+            raise
         finally:
             await clause_queue.put(None)
 
     async def fake_tts(text, speaker="astra", model_id="coda", lang="eng", speed=1.0):
         return {"audio_base64": "UklGRg==", "latency_ms": 5.0}
 
-    monkeypatch.setattr(final, "_commit_turn_state", spy_commit)
-    monkeypatch.setattr(final, "stream_groq_clauses", slow_stream)
+    monkeypatch.setattr(final, "stream_groq_clauses", running_then_cancellable_stream)
     monkeypatch.setattr(final, "run_tts_async", fake_tts)
 
     with TestClient(final.app) as client:
@@ -479,15 +481,44 @@ def test_4e_commit_before_reply_task_and_ordered_commits(monkeypatch):
             ws.send_json({"type": "text_input", "text": "Book a flight from Delhi to Mumbai 2026-12-20"})
             chunk = ws.receive_json()
             assert chunk["type"] == "audio_chunk"
+            assert reply_running.is_set()
             ws.send_json({"type": "barge_in"})
             barge = ws.receive_json()
             assert barge["type"] == "barge_in"
 
+    assert reply_cancelled.is_set()
     ws_sess = captured_sessions[0]
     assert ws_sess.state.booking_type == "flight"
     assert ws_sess.state.slots["origin"] == "Delhi"
     assert ws_sess.state.slots["destination"] == "Mumbai"
     assert ws_sess.state.slots["date"] == "2026-12-20"
+
+    # 2. Submitting two utterances back-to-back over WS applies both in order
+    captured_sessions.clear()
+
+    async def fast_stream(messages, clause_queue, telemetry, groq_client=None, fallback_text=None):
+        await clause_queue.put("Noted.")
+        await clause_queue.put(None)
+
+    monkeypatch.setattr(final, "stream_groq_clauses", fast_stream)
+
+    with TestClient(final.app) as client:
+        with client.websocket_connect("/ws/voice") as ws:
+            ws.send_json({"type": "text_input", "text": "Book a flight from Delhi"})
+            ws.send_json({"type": "text_input", "text": "to Mumbai 2026-12-20"})
+            # Receive until turn_complete for the second utterance
+            completed = 0
+            for _ in range(10):
+                ev = ws.receive_json()
+                if ev["type"] == "turn_complete":
+                    completed += 1
+                    if "Mumbai" in str(captured_sessions[0].state.slots) and completed >= 1:
+                        break
+
+    ordered_sess = captured_sessions[0]
+    assert ordered_sess.state.slots["origin"] == "Delhi"
+    assert ordered_sess.state.slots["destination"] == "Mumbai"
+    assert ordered_sess.state.slots["date"] == "2026-12-20"
 
 
 def test_4f_domain_switch_transfer_and_cab_pickup_date_time():
@@ -621,12 +652,15 @@ def test_4h_summary_wording_ranges_vs_single_dates():
 
 
 def test_outcomes_h_to_l():
-    # H) Language stickiness: "hotel" alone in an English session stays eng
+    # H) Language stickiness + no carry-over notice when nothing was collected
     st_h = ConversationState(session_id="out_h")
     st_h.process_user_utterance("I need a flight", today=FROZEN_TODAY)
     assert st_h.language == "eng"
     st_h.process_user_utterance("hotel", today=FROZEN_TODAY)
     assert st_h.language == "eng"
+    assert st_h.pending_transfer_notice is None
+    dh = DialogueManager.decide(st_h, today=FROZEN_TODAY)
+    assert "carried over" not in dh.question.lower()
 
     # I) Hotel flow with context answers
     st_i = ConversationState(session_id="out_i")
@@ -663,7 +697,7 @@ def test_outcomes_h_to_l():
     st_j.process_user_utterance("हाँ", today=FROZEN_TODAY)
     assert DialogueManager.decide(st_j, today=FROZEN_TODAY).action == "complete_booking"
 
-    # K) Flight flow with noise in the middle
+    # K) Flight flow with noise in the middle: filler repeats normal 1st-ask (no "For example")
     st_k = ConversationState(session_id="out_k")
     st_k.process_user_utterance("flight to Mumbai", today=FROZEN_TODAY)
     dk1 = DialogueManager.decide(st_k, today=FROZEN_TODAY)
@@ -671,17 +705,46 @@ def test_outcomes_h_to_l():
     st_k.process_user_utterance("um", today=FROZEN_TODAY)
     dk2 = DialogueManager.decide(st_k, today=FROZEN_TODAY)
     assert dk2.target_slot == "origin"
-    assert "for example" in dk2.question.lower()
+    assert dk2.question == dk1.question
+    assert "for example" not in dk2.question.lower()
     st_k.process_user_utterance("tomorrow from Delhi", today=FROZEN_TODAY)
     assert st_k.slots["origin"] == "Delhi"
     assert st_k.slots["destination"] == "Mumbai"
     assert st_k.slots["date"] == "2026-12-12"
     assert DialogueManager.decide(st_k, today=FROZEN_TODAY).action == "confirm_booking"
 
-    # L) Early "ok" before any summary does not confirm anything
+    # L) Early "ok" before any summary does not confirm and repeats normal 1st-ask (no "For example")
     st_l = ConversationState(session_id="out_l")
     st_l.process_user_utterance("flight to Mumbai", today=FROZEN_TODAY)
-    DialogueManager.decide(st_l, today=FROZEN_TODAY)
+    dl1 = DialogueManager.decide(st_l, today=FROZEN_TODAY)
     st_l.process_user_utterance("ok", today=FROZEN_TODAY)
     assert st_l.active_intent != "confirming"
-    assert DialogueManager.decide(st_l, today=FROZEN_TODAY).action == "ask_slot"
+    dl2 = DialogueManager.decide(st_l, today=FROZEN_TODAY)
+    assert dl2.action == "ask_slot"
+    assert dl2.question == dl1.question
+    assert "for example" not in dl2.question.lower()
+
+
+def test_bare_numeric_slots_and_frozen_cab_5pm():
+    # pending=nights + "5" -> nights=5 (not parsed as a date)
+    st_n = ConversationState(session_id="bare_nights_5")
+    st_n.set_booking_type("hotel", today=FROZEN_TODAY)
+    st_n.last_question_slot = "nights"
+    st_n.process_user_utterance("5", today=FROZEN_TODAY)
+    assert st_n.slots["nights"] == 5
+    assert "check_in" not in st_n.slots
+
+    # pending=guests + "2" -> guests=2 (not parsed as a date)
+    st_g = ConversationState(session_id="bare_guests_2")
+    st_g.set_booking_type("hotel", today=FROZEN_TODAY)
+    st_g.last_question_slot = "guests"
+    st_g.process_user_utterance("2", today=FROZEN_TODAY)
+    assert st_g.slots["guests"] == 2
+    assert "check_in" not in st_g.slots
+
+    # "cab tomorrow at 5 pm" -> pickup_date=2026-12-12, pickup_time=17:00
+    st_c = ConversationState(session_id="cab_tmrw_5pm")
+    st_c.process_user_utterance("cab tomorrow at 5 pm", today=FROZEN_TODAY)
+    assert st_c.booking_type == "cab"
+    assert st_c.slots["pickup_date"] == "2026-12-12"
+    assert st_c.slots["pickup_time"] == "17:00"

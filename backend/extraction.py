@@ -100,6 +100,11 @@ _NEGATIVE_CUES = frozenset({
     "no", "nope", "nah", "nahi", "nahin", "नहीं", "ना",
 })
 
+_FILLER_WORDS = frozenset({
+    "uh", "um", "uhh", "umm", "ah", "ahh", "eh", "oh", "hmm", "hm", "mm", "mhm",
+    "er", "erm", "huh", "उम्म", "हम्म",
+})
+
 _BOOKING_VERBS = frozenset({
     "book", "reserve", "find", "search", "need", "want", "looking",
     "बुक", "चाहिए", "जाना", "खोजें", "reservar", "reserva", "buscar", "quiero", "necesito",
@@ -254,6 +259,7 @@ class ExtractionResult(BaseModel):
     is_confirmation: bool = False
     is_correction: bool = False
     is_negative: bool = False
+    is_filler_or_backchannel: bool = False
     target_modification_slot: Optional[str] = None
     pending_date_range: Optional[Tuple[str, str]] = None
     rejected_date_range: Optional[Dict[str, str]] = None
@@ -516,6 +522,17 @@ class IntentSlotExtractor:
         has_booking_verb = bool(words.intersection(_BOOKING_VERBS))
         pending_range = range_meta.get("pending_date_range")
         rejected_range = range_meta.get("rejected_date_range")
+        word_list = re.findall(r"[\w\u0900-\u097F]+", lower)
+        is_filler_only = bool(word_list) and all(w in _FILLER_WORDS for w in word_list)
+        is_filler_or_backchannel = (
+            not valid_updates
+            and not is_correction
+            and not is_canceling
+            and not explicit_type
+            and not pending_range
+            and not rejected_range
+            and (is_filler_only or is_confirmation)
+        )
         if is_canceling:
             intent: IntentType = "canceling"
         elif is_correction:
@@ -541,6 +558,7 @@ class IntentSlotExtractor:
             is_confirmation=is_confirmation,
             is_correction=is_correction,
             is_negative=is_negative,
+            is_filler_or_backchannel=is_filler_or_backchannel,
             target_modification_slot=target_mod_slot,
             pending_date_range=pending_range,
             rejected_date_range=rejected_range,

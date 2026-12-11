@@ -94,6 +94,7 @@ class ConversationState:
     last_question_value: Any = None
     ask_counts: Dict[str, int] = field(default_factory=dict)
     conflict_ask_counts: Dict[str, int] = field(default_factory=dict)
+    skip_reask_increment: bool = False
     turn_counter: int = 0
     summary_presented_turn: Optional[int] = None
     pending_transfer_notice: Optional[Dict[str, Any]] = None
@@ -174,6 +175,7 @@ class ConversationState:
         self.last_question_value = None
         self.ask_counts.clear()
         self.conflict_ask_counts.clear()
+        self.skip_reask_increment = False
         self.summary_presented_turn = None
         self.pending_transfer_notice = (
             {"from_type": old_type, "to_type": normalized, "slots": transferred}
@@ -430,6 +432,7 @@ class ConversationState:
         self.last_question_value = None
         self.ask_counts.clear()
         self.conflict_ask_counts.clear()
+        self.skip_reask_increment = False
         self.turn_counter = 0
         self.summary_presented_turn = None
         self.pending_transfer_notice = None
@@ -577,6 +580,14 @@ class ConversationState:
 
         if applied_slots or extraction.is_correction or topic_changed:
             self.summary_presented_turn = None
+
+        self.skip_reask_increment = bool(
+            getattr(extraction, "is_filler_or_backchannel", False)
+            and not applied_slots
+            and not can_confirm_booking
+            and not handled_last_q_yesno
+            and not reask_last_q_slot
+        )
 
         if self.booking_type and self.is_ready_to_confirm() and can_confirm_booking:
             self.active_intent = "confirming"
