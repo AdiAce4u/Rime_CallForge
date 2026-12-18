@@ -519,6 +519,9 @@ class ConversationState:
         prior_corrections_count = len(self.correction_history)
         eff_today = today if today is not None else today_for(self)
 
+        if self.active_intent == "canceling":
+            self.active_intent = "idle"
+
         if extraction.intent == "canceling":
             self.reset()
             self.active_intent = "canceling"
@@ -574,7 +577,7 @@ class ConversationState:
             # Backchannel / early "ok" before summary -> stay in booking without confirming
             if self.active_intent == "idle":
                 self.active_intent = "booking"
-        elif extraction.intent in ("inquiry", "unknown") and self.active_intent == "idle":
+        elif extraction.intent in ("inquiry", "out_of_scope", "unknown") and self.active_intent in ("idle", "out_of_scope", "inquiry", "unknown"):
             self.active_intent = extraction.intent
 
         applied_slots: Dict[str, Any] = {}

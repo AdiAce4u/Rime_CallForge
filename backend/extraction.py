@@ -30,7 +30,7 @@ from backend.text_utils import detect_language_from_text
 if TYPE_CHECKING:
     from backend.conversation_state import ConversationState
 
-IntentType = Literal["booking", "modifying", "confirming", "canceling", "inquiry", "unknown"]
+IntentType = Literal["booking", "modifying", "confirming", "canceling", "inquiry", "out_of_scope", "unknown"]
 LanguageCode = Literal["eng", "hin", "spa"]
 BookingType = Literal["flight", "train", "hotel", "cab"]
 
@@ -87,8 +87,19 @@ _CORRECTION_CUES = (
 
 _CANCEL_CUES = (
     "cancel booking", "cancel the booking", "cancel my", "cancel everything",
-    "cancel it", "cancel all", "cancel this", "never mind", "nevermind",
-    "forget it", "stop booking", "रद्द", "कैंसल", "cancelar", "anular",
+    "cancel it", "cancel all", "cancel this", "cancel that", "never mind", "nevermind",
+    "forget it", "stop booking", "stop it", "stop this",
+    "don't book", "dont book", "do not book", "don't want to book", "dont want to book",
+    "do not want to book", "not booking", "no booking", "no need to book",
+    "drop it", "leave it", "no thanks",
+    "रद्द", "कैंसल", "बुक मत", "मत बुक", "बुक नहीं", "नहीं बुक", "रहने दो",
+    "cancelar", "anular", "no reservar", "no quiero reservar", "no necesito reservar",
+)
+
+_CANCEL_WORD_RE = re.compile(r"(?:^|\s)(?:cancel|stop)(?:\s|[.!?,]|$)", re.IGNORECASE)
+_SWITCH_WITH_CANCEL_RE = re.compile(
+    r"\b(?:instead|rather|switch|actually|change|modify|instead\s+of)\b|बदल|की\s+जगह|cambiar|en\s+lugar\s+de",
+    re.IGNORECASE,
 )
 
 _CONFIRM_CUES = frozenset({
@@ -491,18 +502,24 @@ class IntentSlotExtractor:
 
         # 1. Detect booking type (prefer explicit utterance keyword, else preserve active state)
         explicit_type = cls._detect_booking_type(lower)
+        # Keep comparative/advisory questions (e.g. "cheap vs expensive hotels?") as inquiries
+        # rather than locking a booking type when no booking verb is present.
         if (
             explicit_type
-            and state is not None
-            and state.booking_type is not None
+            and not words.intersection(_BOOKING_VERBS)
             and cls._is_mode_inquiry_question(lower, words)
         ):
             explicit_type = None
         active_type = explicit_type or (state.booking_type if state else None)
 
         # 2. Detect intent signals (canceling, correction, confirmation, negative, inquiry)
-        is_canceling = any(cue in lower for cue in _CANCEL_CUES) and not explicit_type
-        is_correction = any(cue in lower for cue in _CORRECTION_CUES)
+        has_cancel_cue = any(cue in lower for cue in _CANCEL_CUES) or bool(_CANCEL_WORD_RE.search(lower))
+        has_switch_cue = bool(_SWITCH_WITH_CANCEL_RE.search(lower))
+        is_canceling = has_cancel_cue and not (explicit_type and has_switch_cue)
+        if is_canceling:
+            explicit_type = None
+            active_type = state.booking_type if state else None
+        is_correction = (not is_canceling) and any(cue in lower for cue in _CORRECTION_CUES)
         is_negative = bool(words.intersection(_NEGATIVE_CUES))
         is_confirmation = bool(words.intersection(_CONFIRM_CUES)) and not is_correction and not is_canceling and not is_negative
 
@@ -572,7 +589,7 @@ class IntentSlotExtractor:
             intent = "confirming"
         elif explicit_type or valid_updates or pending_range or rejected_range or (active_type and has_booking_verb):
             intent = "booking"
-        elif words.intersection(_INQUIRY_GREETINGS) or "?" in raw:
+        elif words.intersection(_INQUIRY_GREETINGS) or "?" in raw or "¿" in raw or cls._is_mode_inquiry_question(lower, words):
             intent = "inquiry"
         else:
             intent = "unknown"
@@ -633,10 +650,20 @@ class IntentSlotExtractor:
             "?" in lower_text
             or "¿" in lower_text
             or words & {
-                "cheaper", "cheapest", "better", "best", "faster", "fastest", "cost", "price",
-                "prices", "compare", "difference", "which", "what", "how",
-                "क्या", "सस्ता", "सस्ती", "बेहतर", "qué", "cuál", "cual", "barato", "barata", "mejor", "precio",
+                "cheaper", "cheapest", "cheap", "expensive", "costly", "better", "best", "worse",
+                "worst", "good", "worth", "faster", "fastest", "cost", "price", "prices", "compare",
+                "comparison", "difference", "tradeoff", "tradeoffs", "pros", "cons", "option",
+                "options", "recommend", "recommendation", "suggest", "suggestion", "advice",
+                "advise", "vs", "versus", "budget", "luxury", "comfort", "comfortable", "safe",
+                "safety", "reliable", "which", "what", "how", "why", "should", "would",
+                "क्या", "सस्ता", "सस्ती", "महंगा", "महंगी", "बेहतर", "अच्छा", "अच्छी", "कैसा", "कैसी",
+                "विकल्प", "सुझाव", "फायदा", "नुकसान", "कौन",
+                "qué", "cuál", "cual", "barato", "barata", "caro", "cara", "económico", "mejor",
+                "precio", "opciones", "recomienda", "ventajas", "desventajas", "conviene",
             }
+            or "trade-off" in lower_text
+            or "trade off" in lower_text
+            or "vale la pena" in lower_text
         )
 
     @staticmethod

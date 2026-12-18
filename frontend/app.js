@@ -1082,8 +1082,7 @@ function formatTelemetryParts(latency, telemetryEl) {
 }
 
 function updateTurnTelemetry(telemetryEl, latency) {
-  if (!telemetryEl || !latency) return;
-  formatTelemetryParts(latency, telemetryEl);
+  // Latency display is omitted from the live chat transcript and kept in logs & history.
 }
 
 function upsertStreamingAgentTurn(turnId, clauseText, latency = null, speaker = null) {
@@ -1129,23 +1128,13 @@ function appendChatTurn(role, text, latency = null, speaker = null) {
   bubble.textContent = text;
   turnDiv.appendChild(bubble);
 
-  let telemetryEl = null;
-  if (role === "agent") {
-    telemetryEl = document.createElement("div");
-    telemetryEl.className = "turn-telemetry";
-    if (latency) {
-      formatTelemetryParts(latency, telemetryEl);
-    }
-    turnDiv.appendChild(telemetryEl);
-  }
-
   stream.appendChild(turnDiv);
   stream.scrollTop = stream.scrollHeight;
 
   state.chatTurns.push({ role, text, latency, timestamp: new Date().toISOString() });
   updateTurnCounter();
 
-  return { turnDiv, bubble, telemetryEl };
+  return { turnDiv, bubble, telemetryEl: null };
 }
 
 function updateTurnCounter() {

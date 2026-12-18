@@ -9,22 +9,22 @@
 :root,
 html.dark,
 [data-theme="dark"] {
-  --bg-page: #06080d;
-  --bg-sidebar: #080c14;
-  --bg-main: #06080d;
-  --bg-card: #0d121c;
-  --bg-card-subtle: #101622;
-  --bg-card-inner: #080b11;
-  --bg-input: #0a0e17;
+  --bg-page: #121212;
+  --bg-sidebar: #161616;
+  --bg-main: #121212;
+  --bg-card: #1c1c1c;
+  --bg-card-subtle: #222222;
+  --bg-card-inner: #151515;
+  --bg-input: #181818;
   
   --border-card: rgba(255, 255, 255, 0.08);
   --border-subtle: rgba(255, 255, 255, 0.07);
-  --border-input: rgba(255, 255, 255, 0.12);
+  --border-input: rgba(255, 255, 255, 0.13);
   --border-focus: rgba(16, 185, 129, 0.5);
 
-  --text-primary: #f8fafc;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-primary: #f5f5f5;
+  --text-secondary: #a3a3a3;
+  --text-muted: #737373;
 
   --accent-green: #10b981;
   --accent-green-bg: rgba(16, 185, 129, 0.1);
@@ -38,26 +38,26 @@ html.dark,
   --accent-red-bg: rgba(239, 68, 68, 0.12);
   --accent-red-border: rgba(239, 68, 68, 0.35);
 
-  --bubble-user: #172235;
-  --bubble-user-border: #243552;
+  --bubble-user: #2a2a2a;
+  --bubble-user-border: #3a3a3a;
   --bubble-user-text: #ffffff;
 
-  --bubble-agent: #0e1522;
-  --bubble-agent-border: #1a273e;
-  --bubble-agent-text: #f1f5f9;
+  --bubble-agent: #1e1e1e;
+  --bubble-agent-border: #2e2e2e;
+  --bubble-agent-text: #f5f5f5;
 
-  --bg-pill: rgba(255, 255, 255, 0.04);
-  --border-pill: rgba(255, 255, 255, 0.08);
-  --text-pill: #cbd5e1;
+  --bg-pill: rgba(255, 255, 255, 0.05);
+  --border-pill: rgba(255, 255, 255, 0.09);
+  --text-pill: #d4d4d4;
 
-  --bg-btn: #101724;
+  --bg-btn: #222222;
   --border-btn: rgba(255, 255, 255, 0.1);
-  --bg-btn-hover: #172033;
+  --bg-btn-hover: #2c2c2c;
 
-  --nav-hover-bg: rgba(255, 255, 255, 0.04);
+  --nav-hover-bg: rgba(255, 255, 255, 0.05);
   --nav-active-bg: rgba(16, 185, 129, 0.1);
 
-  --bg-card-gradient-end: #090e17;
+  --bg-card-gradient-end: #171717;
   --card-shadow: 0 24px 60px -12px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --mic-bg: #ffffff;
   --mic-svg: #000000;

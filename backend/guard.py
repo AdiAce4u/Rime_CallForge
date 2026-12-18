@@ -94,12 +94,19 @@ class OutputGuard:
         decision: DialogueDecision,
         state: ConversationState,
         today: Optional[date] = None,
-        max_words: int = 45,
+        max_words: Optional[int] = None,
     ) -> None:
         self.decision = decision
         self.state = state
         self.today = today
-        self.max_words = max_words
+        if max_words is not None:
+            self.max_words = max_words
+        elif decision.action == "greet_or_assist":
+            self.max_words = 90
+        elif decision.action == "answer_then_return":
+            self.max_words = 75
+        else:
+            self.max_words = 45
         self.lang = decision.language if decision.language in ("eng", "hin", "spa") else state.language
         if self.lang not in ("eng", "hin", "spa"):
             self.lang = "eng"

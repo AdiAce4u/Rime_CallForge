@@ -58,11 +58,15 @@ _DATE_SLOT_NAMES = frozenset({"date", "check_in", "check_out", "return_date", "p
 
 _OFFSCRIPT_QUESTION_RE = re.compile(
     r"(?:\?|¿|\b(?:what|which|when|where|who|whom|whose|why|how|can|could|would|should|do|does|did|is|are|will|"
-    r"cheaper|better|best|compare|difference|price|prices|cost|luggage|baggage|weather|meals|wifi|"
-    r"kya|kaise|kaisa|kaisi|kaun|kaunsa|kab|kahan|kitna|kitne|sasta|sasti|"
+    r"cheaper|cheapest|cheap|expensive|costly|better|best|worse|worst|good|worth|faster|fastest|"
+    r"compare|comparison|difference|tradeoff|tradeoffs|pros|cons|option|options|recommend|recommendation|"
+    r"suggest|suggestion|advice|advise|vs|versus|budget|luxury|comfort|comfortable|safe|safety|reliable|"
+    r"price|prices|cost|luggage|baggage|weather|meals|wifi|"
+    r"kya|kaise|kaisa|kaisi|kaun|kaunsa|kab|kahan|kitna|kitne|sasta|sasti|mehenga|mehnga|accha|achha|"
     r"qué|que|cuál|cual|cuáles|cuales|cómo|como|cuándo|cuando|dónde|donde|quién|quien|por\s+qué|cuánto|cuanto|"
-    r"barato|barata|mejor|precio|precios|equipaje)\b|"
-    r"(?:क्या|कैसे|कैसा|कैसी|कब|कहाँ|कहां|कौन|कौनसा|कौनसी|कितना|कितने|कितनी|सस्ता|सस्ती|बेहतर|सुझाव|किराया|सामान))",
+    r"barato|barata|caro|cara|económico|mejor|precio|precios|equipaje|opciones|recomienda|ventajas|desventajas)\b|"
+    r"trade[-\s]off|vale\s+la\s+pena|"
+    r"(?:क्या|कैसे|कैसा|कैसी|कब|कहाँ|कहां|कौन|कौनसा|कौनसी|कितना|कितने|कितनी|सस्ता|सस्ती|महंगा|महंगी|बेहतर|अच्छा|अच्छी|सुझाव|विकल्प|फायदा|नुकसान|किराया|सामान))",
     re.IGNORECASE,
 )
 
@@ -325,8 +329,9 @@ class DialogueManager:
         captured, derived = cls._build_captured_for_state(state)
         had_progress = bool(getattr(state, "last_turn_had_progress", False))
 
-        # 1. Cancellation intent
+        # 1. Cancellation intent (fires once, then resets active_intent to idle)
         if state.active_intent == "canceling":
+            state.active_intent = "idle"
             state.last_question_slot = None
             state.last_question_value = None
             state.consecutive_offscript_turns = 0
@@ -445,7 +450,33 @@ class DialogueManager:
             state.last_question_value = None
             state.consecutive_offscript_turns = 0
             question = _GENERAL_PROMPTS["clarify_booking_type"][lang]
-            action: DialogueActionType = "greet_or_assist" if state.active_intent in ("idle", "inquiry") else "clarify_booking_type"
+            action: DialogueActionType = (
+                "greet_or_assist"
+                if state.active_intent in ("idle", "inquiry", "out_of_scope")
+                else "clarify_booking_type"
+            )
+            last_text = getattr(state, "last_user_text", "") or ""
+            is_out_of_scope = state.active_intent == "out_of_scope"
+            is_advisory = (
+                action == "greet_or_assist"
+                and state.active_intent == "inquiry"
+                and (bool(_OFFSCRIPT_QUESTION_RE.search(last_text)) or not _CHITCHAT_RE.search(last_text))
+            )
+            if is_out_of_scope:
+                directive = (
+                    "Politely decline the non-travel request in one brief sentence, explain that you only "
+                    "assist with travel planning and bookings (flights, trains, hotels, cabs), and ask how "
+                    "you can help with their travel."
+                )
+            elif is_advisory:
+                directive = (
+                    "Answer the user's travel question directly and helpfully (compare options, tradeoffs, "
+                    "cheap vs expensive tiers, comfort vs speed/budget, or pros and cons for hotels, trains, "
+                    "cabs, or flights) without inventing live prices or claiming a booking. "
+                    "Briefly offer to help book when they are ready."
+                )
+            else:
+                directive = f"Ask only one question to identify whether the user wants a flight, train, hotel, or cab: {question}"
             return DialogueDecision(
                 action=action,
                 language=lang,
@@ -457,7 +488,7 @@ class DialogueManager:
                 captured=captured,
                 derived=derived,
                 mode=_ACTION_MODE_MAP[action],
-                directive=f"Ask only one question to identify whether the user wants a flight, train, hotel, or cab: {question}",
+                directive=directive,
             )
 
         # 4. Determine missing mandatory slots (or re-ask rejected optional slot from last_question_slot)
@@ -474,16 +505,26 @@ class DialogueManager:
             next_slot = missing[0] if missing else reask_slot  # type: ignore[assignment]
 
             # 4A-bis (2A): answer_then_return BEFORE ask_slot (max 2 consecutive turns)
+            last_ext_intent = getattr(state.last_extraction, "intent", None) if state.last_extraction else None
+            is_oos_mid_booking = last_ext_intent == "out_of_scope"
             if (
                 not had_progress
                 and not getattr(state, "skip_reask_increment", False)
                 and getattr(state, "consecutive_offscript_turns", 0) < 2
-                and cls._is_offscript_question_or_chitchat(getattr(state, "last_user_text", ""))
+                and (is_oos_mid_booking or cls._is_offscript_question_or_chitchat(getattr(state, "last_user_text", "")))
             ):
                 state.consecutive_offscript_turns = getattr(state, "consecutive_offscript_turns", 0) + 1
                 return_q = cls.get_slot_question(booking_type, next_slot, lang)
                 state.last_question_slot = next_slot
                 state.last_question_value = None
+                atr_directive = (
+                    f"Politely decline the non-travel request in one brief sentence (you only help with travel), "
+                    f"then ask ONLY for '{next_slot}': {return_q}"
+                    if is_oos_mid_booking
+                    else f"Answer the user's question helpfully in 1-2 concise sentences (compare tradeoffs, options, "
+                    f"or budget vs premium qualitatively without inventing exact live prices or availability), "
+                    f"then ask ONLY for '{next_slot}': {return_q}"
+                )
                 return DialogueDecision(
                     action="answer_then_return",
                     language=lang,
@@ -500,10 +541,7 @@ class DialogueManager:
                     question_slot=next_slot,
                     return_question=return_q,
                     mode=_ACTION_MODE_MAP["answer_then_return"],
-                    directive=(
-                        f"Answer the user's off-script question in one concise sentence without inventing prices or availability, "
-                        f"then ask ONLY for '{next_slot}': {return_q}"
-                    ),
+                    directive=atr_directive,
                 )
 
             if had_progress:
@@ -1002,18 +1040,48 @@ def build_response_messages(
     if decision.return_question:
         blocks.extend(["", "[RETURN_QUESTION]", decision.return_question])
 
-    rules: List[str] = [
-        "",
-        "[RESPONSE STYLE]",
-        "You are Saarthi, a warm, quick travel concierge speaking aloud.",
-        "Reply = (1) a brief natural acknowledgement using the user's own details from JUST_CAPTURED, skipped if nothing was captured or the turn is a repeat; (2) exactly ONE question about QUESTION_SLOT, using the provided QUESTION text as its meaning.",
-        "Max 2 short sentences, about 30 words. Vary phrasing from your previous replies. No lists, markdown, emojis.",
-        "If the user asked something off-script, answer it in one sentence first (only from general knowledge or the state; if unsure say you can't check live prices or availability yet), then ask QUESTION.",
-        "NEVER ask for anything listed under KNOWN SLOTS. Do NOT re-ask already collected fields.",
-        "Never invent prices, availability, flight/train/cab numbers, hotel names, confirmation IDs. Never claim a booking has succeeded.",
-        f"Language requirement: {language_directive}",
-        "Reply in the user's language and script; no English words inside Hindi/Spanish replies except place names.",
-    ]
+    is_out_of_scope = (
+        decision.action == "greet_or_assist"
+        and decision.directive.startswith("Politely decline the non-travel")
+    )
+    is_advisory_assist = (
+        decision.action == "greet_or_assist"
+        and decision.directive.startswith("Answer the user's travel question")
+    )
+
+    if is_out_of_scope:
+        rules: List[str] = [
+            "",
+            "[RESPONSE STYLE]",
+            "Politely decline the non-travel request in 1 short sentence.",
+            "State that you are Saarthi, a travel concierge for flights, trains, hotels, cabs, and trip planning, and ask how you can help with their travel.",
+            "Max 2 sentences, no lists/markdown/emojis.",
+            f"Language: {language_directive}",
+        ]
+    elif is_advisory_assist:
+        rules = [
+            "",
+            "[RESPONSE STYLE]",
+            "Answer the user's travel question directly and thoughtfully (options, tradeoffs, cheap vs expensive tiers, destinations).",
+            "2 to 4 concise spoken sentences (under 75 words). No lists, markdown, or emojis.",
+            "Never invent exact live prices, availability, or claim a booking succeeded. Briefly offer to help book when ready.",
+            f"Language: {language_directive}",
+        ]
+    else:
+        length_hint = (
+            "2 to 3 concise sentences (under 60 words)."
+            if decision.action == "answer_then_return"
+            else "Max 2 short sentences (~30 words)."
+        )
+        rules = [
+            "",
+            "[RESPONSE STYLE]",
+            "Acknowledge JUST_CAPTURED briefly (skip if none/repeat), then ask ONE question about QUESTION_SLOT using QUESTION.",
+            f"{length_hint} No lists, markdown, or emojis.",
+            "If off-script, answer briefly first (without inventing live prices/availability), then ask QUESTION.",
+            "Never re-ask KNOWN SLOTS or claim a booking succeeded.",
+            f"Language: {language_directive}",
+        ]
     if session.state.last_update_result and session.state.last_update_result.corrections:
         for corr in session.state.last_update_result.corrections:
             c_slot = corr["slot"]
