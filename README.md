@@ -2,6 +2,8 @@
 
 A low-latency, full-duplex conversational voice assistant powered by **Deepgram Nova-3 Live Streaming STT**, **Groq Streaming LLM** (`qwen/qwen3.8-27b`), and **Rime Coda TTS** (`coda`) over a bidirectional WebSocket pipeline (`/ws/voice`).
 
+**Live Demo:** https://rime-callforge.onrender.com
+
 ---
 
 ## Repository Structure
